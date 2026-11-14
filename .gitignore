@@ -1,3 +1,4 @@
 .zig-cache/*
 .todo.csv
+zig-out/
 

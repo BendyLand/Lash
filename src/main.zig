@@ -1,14 +1,37 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+const handled_signals = [_]std.posix.SIG{
+    .INT,
+    .TERM,
+    .HUP,
+    .QUIT,
+    .PIPE,
+};
+
+fn handledSignalMask() std.posix.sigset_t {
+    var mask = std.posix.sigemptyset();
+    for (handled_signals) |sig| {
+        std.posix.sigaddset(&mask, sig);
+    }
+    return mask;
+}
 
 pub fn main(init: std.process.Init) !void {
-    // register SIGINT (Ctrl+C) and SIGTERM
+    // Register terminating signal handlers so temporary scripts are cleaned up on exit.
     const act = std.posix.Sigaction{
         .handler = .{ .handler = signalHandler },
-        .mask = std.posix.sigemptyset(),
+        .mask = handledSignalMask(),
         .flags = 0,
     };
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    for (handled_signals) |sig| {
+        var old_act: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &old_act);
+        if ((old_act.flags & std.posix.SA.SIGINFO) == 0 and old_act.handler.handler == std.posix.SIG.IGN) {
+            continue;
+        }
+        std.posix.sigaction(sig, &act, null);
+    }
     const allocator = std.heap.page_allocator;
     // use other allocator to test for memory leaks:
     //
@@ -25,15 +48,19 @@ pub fn main(init: std.process.Init) !void {
     try runMain(allocator, init);
 }
 
-var global_temp_path: ?[:0]const u8 = null;
+var global_temp_path: std.atomic.Value(?[*:0]const u8) = .init(null);
 
 fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
-    if (global_temp_path) |path| {
+    if (global_temp_path.swap(null, .acq_rel)) |path| {
         // unlink is async-signal-safe.
-        _ = std.posix.system.unlink(path.ptr);
+        _ = std.posix.system.unlink(path);
     }
-    const sig_val = @intFromEnum(sig);
-    std.process.exit(@intCast(128 + sig_val));
+    const exit_code: u8 = 128 +| @as(u8, @truncate(@intFromEnum(sig)));
+    if (builtin.link_libc) {
+        std.c._exit(exit_code);
+    } else {
+        std.process.exit(exit_code);
+    }
 }
 
 pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
@@ -82,19 +109,12 @@ pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
             std.debug.print("Error constructing shell file: {any}\n", .{err});
             return;
         };
-        var buf: [2]u8 = undefined;
-        init.io.random(&buf);
-        const rand_num = std.mem.readInt(u16, &buf, .little);
-        var temp = try TempFile.create(allocator, init, shell_file, rand_num);
-        global_temp_path = temp.path;
-        defer {
-            temp.delete(init) catch |err| {
-                std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
-            };
-            global_temp_path = null;
-        }
+        defer allocator.free(shell_file);
+        var temp = try TempFile.create(allocator, init.io, shell_file);
+        defer temp.delete(init.io) catch |err| {
+            std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+        };
         _ = try runShellFile(init.io, temp.path);
-        allocator.free(shell_file);
     }
     else {
         std.debug.print("Section '{s}' not found.\n", .{args[1]});
@@ -108,7 +128,7 @@ pub fn splitAtIndentedLines(allocator: std.mem.Allocator, input: []const u8) ![]
     var index: usize = 0;
     while (lines.next()) |line| {
         const is_start = line.len > 0 and !std.ascii.isWhitespace(line[0]);
-        const is_title = std.mem.containsAtLeastScalar(u8, line, 1, ':');
+        const is_title = std.mem.containsAtLeastScalar(u8, line, ':', 1);
         if (is_start and is_title and index != 0) {
             const segment = std.mem.trimEnd(u8, input[current_start .. line.ptr - input.ptr], "\n");
             try parts.append(allocator, segment);
@@ -182,24 +202,62 @@ const TempFile = struct {
     path: [:0]const u8,
 
     /// Creates a new temporary file with the given contents.
-    pub fn create(allocator: std.mem.Allocator, init: std.process.Init, contents: []const u8, rand_num: u64) !TempFile {
+    pub fn create(allocator: std.mem.Allocator, io: std.Io, contents: []const u8) !TempFile {
         const cwd = std.Io.Dir.cwd();
-        const path = try std.fmt.allocPrintSentinel(allocator, "lash_{x}.sh", .{rand_num}, 0);
-        var file = try cwd.createFile(init.io, path, .{ .truncate = true });
-        defer file.close(init.io);
-        var w = file.writer(init.io, &.{});
-        try std.Io.Writer.writeAll(&w.interface, contents);
-        return TempFile{
-            .allocator = allocator,
-            .path = path,
-        };
+        const block_mask = handledSignalMask();
+        while (true) {
+            var buf: [4]u8 = undefined;
+            io.random(&buf);
+            const rand_num = std.mem.readInt(u32, &buf, .little);
+            const path = try std.fmt.allocPrintSentinel(allocator, "lash_{x}.sh", .{rand_num}, 0);
+
+            var old_mask: std.posix.sigset_t = undefined;
+            std.posix.sigprocmask(std.posix.SIG.BLOCK, &block_mask, &old_mask);
+            var file = cwd.createFile(io, path, .{ .exclusive = true }) catch |err| {
+                std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+                allocator.free(path);
+                if (err == error.PathAlreadyExists) continue;
+                return err;
+            };
+            global_temp_path.store(path.ptr, .release);
+            std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+
+            errdefer {
+                std.posix.sigprocmask(std.posix.SIG.BLOCK, &block_mask, &old_mask);
+                if (global_temp_path.swap(null, .acq_rel) != null) {
+                    cwd.deleteFile(io, path) catch {};
+                }
+                std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+                allocator.free(path);
+            }
+            defer file.close(io);
+
+            var w = file.writer(io, &.{});
+            try std.Io.Writer.writeAll(&w.interface, contents);
+            try w.interface.flush();
+
+            return TempFile{
+                .allocator = allocator,
+                .path = path,
+            };
+        }
     }
 
     /// Deletes the temporary file and frees the path.
-    pub fn delete(self: *TempFile, init: std.process.Init) !void {
+    pub fn delete(self: *TempFile, io: std.Io) !void {
+        const block_mask = handledSignalMask();
+        var old_mask: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &block_mask, &old_mask);
+        _ = global_temp_path.swap(null, .acq_rel);
+        defer {
+            self.allocator.free(self.path);
+            std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
+        }
         const cwd = std.Io.Dir.cwd();
-        try cwd.deleteFile(init.io, self.path);
-        self.allocator.free(self.path);
+        cwd.deleteFile(io, self.path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
     }
 };
 
@@ -210,8 +268,14 @@ pub fn runShellFile(io: std.Io, path: [:0]const u8) !u8 {
         .stdout = .inherit,
         .stderr = .inherit,
     });
+    defer child.kill(io);
     const status = try child.wait(io);
-    return status.exited;
+    return switch (status) {
+        .exited => |code| code,
+        .signal => |sig| 128 +| @as(u8, @truncate(@intFromEnum(sig))),
+        .stopped => |sig| 128 +| @as(u8, @truncate(@intFromEnum(sig))),
+        .unknown => 1,
+    };
 }
 
 pub fn printHelp() void {
@@ -271,3 +335,56 @@ pub fn printSection(init: std.process.Init, args: []const [:0]const u8, entries:
     std.debug.print("Section '{s}' not found.\n", .{args[2]});
 }
 
+test "runShellFile handles signal-terminated child and cleans up temp file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const script = try constructShellFile(allocator, "kill -TERM $$\n");
+    defer allocator.free(script);
+
+    var temp = try TempFile.create(allocator, io, script);
+    const path_copy = try allocator.dupe(u8, temp.path);
+    defer allocator.free(path_copy);
+
+    const code = blk: {
+        defer temp.delete(io) catch unreachable;
+        break :blk try runShellFile(io, temp.path);
+    };
+
+    try std.testing.expectEqual(@as(u8, 128 + @intFromEnum(std.posix.SIG.TERM)), code);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), global_temp_path.load(.acquire));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, path_copy, .{}));
+}
+
+test "TempFile.delete tolerates already-removed file without leaking" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var temp = try TempFile.create(allocator, io, "#!/bin/bash\nexit 0\n");
+    try std.Io.Dir.cwd().deleteFile(io, temp.path);
+    try temp.delete(io);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), global_temp_path.load(.acquire));
+}
+
+test "splitAtIndentedLines and parseEntries parse multiple sections" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\first:
+        \\    echo "one"
+        \\
+        \\second:
+        \\    echo "two: colon"
+        \\    echo "three"
+        \\
+    ;
+
+    const sections = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(sections);
+    try std.testing.expectEqual(@as(usize, 2), sections.len);
+
+    var entries = try parseEntries(allocator, sections);
+    defer freeMap(allocator, &entries);
+
+    try std.testing.expectEqualStrings("echo \"one\"", entries.get("first").?);
+    try std.testing.expectEqualStrings("echo \"two: colon\"\necho \"three\"", entries.get("second").?);
+}
