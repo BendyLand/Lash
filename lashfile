@@ -1,2 +1,5 @@
+TEST="This is a test"
+
 first:
 	echo "This is a test of 'lash'"
+	echo "Test == $TEST"

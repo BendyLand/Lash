@@ -63,21 +63,222 @@ fn signalHandler(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
+pub const default_shell = "bash";
+
+pub const ShellKind = enum {
+    bash_like,
+    posix_sh,
+    fish,
+    nu,
+
+    pub fn fromSpec(spec: []const u8) ShellKind {
+        var it = std.mem.tokenizeAny(u8, spec, " \t");
+        var tok = it.next() orelse return .bash_like;
+        var base = std.fs.path.basename(tok);
+
+        if (std.mem.eql(u8, base, "env")) {
+            while (it.next()) |next_tok| {
+                if (next_tok.len > 0 and next_tok[0] == '-') continue;
+                if (std.mem.indexOfScalar(u8, next_tok, '=') != null) continue;
+                tok = next_tok;
+                base = std.fs.path.basename(tok);
+                break;
+            } else {
+                return .bash_like;
+            }
+        }
+
+        if (std.mem.endsWith(u8, base, ".exe")) {
+            base = base[0 .. base.len - 4];
+        }
+
+        if (std.mem.eql(u8, base, "bash") or
+            std.mem.eql(u8, base, "zsh") or
+            std.mem.eql(u8, base, "ksh") or
+            std.mem.eql(u8, base, "ksh93") or
+            std.mem.eql(u8, base, "mksh") or
+            std.mem.eql(u8, base, "oksh") or
+            std.mem.eql(u8, base, "pdksh") or
+            std.mem.eql(u8, base, "osh"))
+        {
+            return .bash_like;
+        }
+        if (std.mem.eql(u8, base, "fish")) {
+            return .fish;
+        }
+        if (std.mem.eql(u8, base, "nu") or std.mem.eql(u8, base, "nushell")) {
+            return .nu;
+        }
+        return .posix_sh;
+    }
+};
+
+pub const CliOptions = struct {
+    shell: ?[]const u8 = null,
+    positional: [4][]const u8 = .{ "", "", "", "" },
+    positional_len: usize = 0,
+    show_help: bool = false,
+};
+
+pub const CliParseError = error{
+    MissingShellValue,
+    EmptyShellValue,
+    UnknownOption,
+};
+
+pub fn parseCliArgs(args: anytype) CliParseError!CliOptions {
+    var opts: CliOptions = .{};
+    var after_double_dash = false;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (!after_double_dash) {
+            if (std.mem.eql(u8, arg, "--")) {
+                after_double_dash = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+                opts.show_help = true;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--shell")) {
+                if (i + 1 >= args.len) return error.MissingShellValue;
+                i += 1;
+                const val = std.mem.trim(u8, @as([]const u8, args[i]), " \t");
+                if (val.len == 0) return error.EmptyShellValue;
+                opts.shell = val;
+                continue;
+            }
+            if (std.mem.startsWith(u8, arg, "--shell=")) {
+                const val = std.mem.trim(u8, arg["--shell=".len..], " \t");
+                if (val.len == 0) return error.EmptyShellValue;
+                opts.shell = val;
+                continue;
+            }
+            if (arg.len > 2 and std.mem.startsWith(u8, arg, "-s")) {
+                const val = std.mem.trim(u8, arg[2..], " \t");
+                if (val.len == 0) return error.EmptyShellValue;
+                opts.shell = val;
+                continue;
+            }
+            if (arg.len > 1 and arg[0] == '-') {
+                return error.UnknownOption;
+            }
+        }
+        if (opts.positional_len < opts.positional.len) {
+            opts.positional[opts.positional_len] = arg;
+            opts.positional_len += 1;
+        }
+    }
+    return opts;
+}
+
+pub fn resolveShell(
+    cli_shell: ?[]const u8,
+    lashfile_shell: ?[]const u8,
+    env_shell: ?[]const u8,
+) []const u8 {
+    if (cli_shell) |s| {
+        const trimmed = std.mem.trim(u8, s, " \t");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (lashfile_shell) |s| {
+        const trimmed = std.mem.trim(u8, s, " \t");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (env_shell) |s| {
+        const trimmed = std.mem.trim(u8, s, " \t");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return default_shell;
+}
+
+pub fn parseLashShellLine(raw_line: []const u8) ?[]const u8 {
+    if (raw_line.len == 0 or std.ascii.isWhitespace(raw_line[0])) return null;
+    var line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (hasKeywordPrefix(line, "export")) {
+        line = std.mem.trimStart(u8, line["export".len..], " \t");
+    }
+    if (!std.mem.startsWith(u8, line, "LASH_SHELL")) return null;
+    var rest = std.mem.trimStart(u8, line["LASH_SHELL".len..], " \t");
+    if (rest.len == 0 or rest[0] != '=') return null;
+    if (rest.len > 1 and rest[1] == '=') return null;
+    rest = std.mem.trimStart(u8, rest[1..], " \t");
+    if (rest.len == 0) return "";
+
+    if (rest[0] == '"' or rest[0] == '\'') {
+        const quote = rest[0];
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (quote == '"' and rest[i] == '\\' and i + 1 < rest.len) {
+                i += 1;
+                continue;
+            }
+            if (rest[i] == quote) {
+                const inner = std.mem.trim(u8, rest[1..i], " \t");
+                const trailing = std.mem.trimStart(u8, rest[i + 1 ..], " \t");
+                if (trailing.len == 0 or trailing[0] == '#') {
+                    return inner;
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    var end: usize = 0;
+    while (end < rest.len) : (end += 1) {
+        if (rest[end] == '#' and (end == 0 or std.ascii.isWhitespace(rest[end - 1]))) {
+            break;
+        }
+    }
+    return std.mem.trim(u8, rest[0..end], " \t");
+}
+
+pub fn extractLashfileShell(input: []const u8) ?[]const u8 {
+    var result: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        const line_no_cr = std.mem.trimEnd(u8, line, "\r");
+        const trimmed = std.mem.trim(u8, line_no_cr, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        if (std.ascii.isWhitespace(line_no_cr[0])) break;
+
+        if (parseLashShellLine(line_no_cr)) |val| {
+            if (val.len > 0) result = val;
+            continue;
+        }
+
+        // Stop scanning once we hit the first section header.
+        if (trimmed.len > 1 and trimmed[trimmed.len - 1] == ':' and std.mem.indexOfScalar(u8, trimmed, '=') == null) {
+            break;
+        }
+    }
+    return result;
+}
+
 pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     defer init.arena.allocator().free(args);
-    if (args.len < 2) {
+
+    const cli_opts = parseCliArgs(args) catch |err| {
+        switch (err) {
+            error.MissingShellValue => std.debug.print("Error: Missing shell value after -s/--shell.\n\n", .{}),
+            error.EmptyShellValue => std.debug.print("Error: Shell value cannot be empty.\n\n", .{}),
+            error.UnknownOption => std.debug.print("Error: Unknown command-line option.\n\n", .{}),
+        }
         printHelp();
         return;
-    }
-    else if (std.mem.eql(u8, args[1], "help")) {
+    };
+
+    if (cli_opts.show_help or cli_opts.positional_len == 0 or std.mem.eql(u8, cli_opts.positional[0], "help")) {
         printHelp();
         return;
-    }
-    else if (std.mem.eql(u8, args[1], "completions")) {
+    } else if (std.mem.eql(u8, cli_opts.positional[0], "completions")) {
         try printCompletionScript(init);
         return;
     }
+
     const file = std.Io.Dir.cwd().openFile(init.io, "lashfile", .{}) catch |err| {
         std.debug.print("Unable to open file: {any}\n", .{err});
         return;
@@ -88,24 +289,37 @@ pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
         return;
     };
     defer allocator.free(contents);
-    const sections = try splitAtIndentedLines(allocator, contents);
-    defer allocator.free(sections);
-    var entries = try parseEntries(allocator, sections);
-    defer freeMap(allocator, &entries);
-    if (std.mem.eql(u8, args[1], "sections")) {
-        var it = entries.iterator();
+
+    const lashfile_shell = extractLashfileShell(contents);
+    const env_shell = init.environ_map.get("LASH_SHELL");
+    const effective_shell = resolveShell(cli_opts.shell, lashfile_shell, env_shell);
+    const shell_kind = ShellKind.fromSpec(effective_shell);
+
+    const segments = try splitAtIndentedLinesForShell(allocator, shell_kind, contents);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, shell_kind, segments);
+    defer parsed.deinit(allocator);
+
+    const target = cli_opts.positional[0];
+    if (std.mem.eql(u8, target, "sections")) {
+        var it = parsed.sections.iterator();
         while (it.next()) |entry| {
             try println(init, entry.key_ptr.*);
         }
         return;
-    }
-    else if (std.mem.eql(u8, args[1], "print")) {
-        try printSection(init, args, entries);
+    } else if (std.mem.eql(u8, target, "globals")) {
+        for (parsed.globals.keys()) |key| {
+            try println(init, key);
+        }
+        return;
+    } else if (std.mem.eql(u8, target, "print")) {
+        const print_name = if (cli_opts.positional_len >= 2) cli_opts.positional[1] else null;
+        try printTargetName(init, print_name, parsed);
         return;
     }
-    const command = entries.get(args[1]);
-    if (command) |cmd| {
-        const shell_file = constructShellFile(allocator, cmd) catch |err| {
+
+    if (parsed.sections.get(target)) |cmd| {
+        const shell_file = constructShellFileForShell(allocator, effective_shell, cmd) catch |err| {
             std.debug.print("Error constructing shell file: {any}\n", .{err});
             return;
         };
@@ -114,54 +328,946 @@ pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
         defer temp.delete(init.io) catch |err| {
             std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
         };
-        _ = try runShellFile(init.io, temp.path);
-    }
-    else {
-        std.debug.print("Section '{s}' not found.\n", .{args[1]});
+        _ = runShellFileForShell(allocator, init.io, effective_shell, temp.path) catch |err| {
+            std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
+            return;
+        };
+    } else if (parsed.globals.get(target)) |var_def| {
+        const body = constructGlobalPrintBodyForShell(allocator, shell_kind, parsed.globals_script, target, var_def) catch |err| {
+            std.debug.print("Error constructing shell file: {any}\n", .{err});
+            return;
+        };
+        defer allocator.free(body);
+        const shell_file = constructShellFileForShell(allocator, effective_shell, body) catch |err| {
+            std.debug.print("Error constructing shell file: {any}\n", .{err});
+            return;
+        };
+        defer allocator.free(shell_file);
+        var temp = try TempFile.create(allocator, init.io, shell_file);
+        defer temp.delete(init.io) catch |err| {
+            std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+        };
+        _ = runShellFileForShell(allocator, init.io, effective_shell, temp.path) catch |err| {
+            std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
+            return;
+        };
+    } else {
+        std.debug.print("Section or global '{s}' not found.\n", .{target});
     }
 }
 
-pub fn splitAtIndentedLines(allocator: std.mem.Allocator, input: []const u8) ![]const []const u8 {
-    var lines = std.mem.splitScalar(u8, input, '\n');
-    var parts: std.ArrayList([]const u8) = .empty;
-    var current_start: usize = 0;
-    var index: usize = 0;
-    while (lines.next()) |line| {
-        const is_start = line.len > 0 and !std.ascii.isWhitespace(line[0]);
-        const is_title = std.mem.containsAtLeastScalar(u8, line, ':', 1);
-        if (is_start and is_title and index != 0) {
-            const segment = std.mem.trimEnd(u8, input[current_start .. line.ptr - input.ptr], "\n");
-            try parts.append(allocator, segment);
-            current_start = line.ptr - input.ptr;
+fn isIdentStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_';
+}
+
+fn isIdentContinue(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn isNuIdentContinue(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+fn isSimpleAssignment(line: []const u8) bool {
+    if (line.len == 0 or !isIdentStart(line[0])) return false;
+    var i: usize = 1;
+    while (i < line.len and isIdentContinue(line[i])) : (i += 1) {}
+    if (i < line.len and line[i] == '[') {
+        i += 1;
+        var depth: usize = 1;
+        while (i < line.len and depth > 0) : (i += 1) {
+            if (line[i] == '[') depth += 1 else if (line[i] == ']') depth -= 1;
         }
-        index += 1;
+        if (depth != 0) return false;
     }
-    // add the final segment
-    if (current_start < input.len) {
-        const final_segment = std.mem.trimEnd(u8, input[current_start..], "\n");
-        try parts.append(allocator, final_segment);
+    if (i < line.len and line[i] == '=') return true;
+    if (i + 1 < line.len and line[i] == '+' and line[i + 1] == '=') return true;
+    return false;
+}
+
+fn hasKeywordPrefix(line: []const u8, kw: []const u8) bool {
+    return std.mem.startsWith(u8, line, kw) and
+        line.len > kw.len and
+        (line[kw.len] == ' ' or line[kw.len] == '\t');
+}
+
+pub fn isBashVarAssignment(line: []const u8) bool {
+    if (line.len == 0 or std.ascii.isWhitespace(line[0])) return false;
+    if (isSimpleAssignment(line)) return true;
+    return hasKeywordPrefix(line, "export") or
+        hasKeywordPrefix(line, "readonly") or
+        hasKeywordPrefix(line, "declare") or
+        hasKeywordPrefix(line, "typeset");
+}
+
+pub fn parseFishSetVarName(raw_line: []const u8) ?[]const u8 {
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (line.len == 0 or std.ascii.isWhitespace(line[0])) return null;
+    if (!hasKeywordPrefix(line, "set")) return null;
+
+    var pos: usize = "set".len;
+    var end_of_opts = false;
+
+    while (pos < line.len) {
+        while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) : (pos += 1) {}
+        if (pos >= line.len or line[pos] == '#' or line[pos] == ';') break;
+        if (line[pos] == '\\' and pos + 1 == line.len) break;
+
+        const tok_start = pos;
+        var in_single = false;
+        var in_double = false;
+        var escaped = false;
+
+        while (pos < line.len) : (pos += 1) {
+            const c = line[pos];
+            if (in_single) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\' and pos + 1 < line.len and (line[pos + 1] == '\'' or line[pos + 1] == '\\')) {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '\'') in_single = false;
+                continue;
+            }
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (in_double) {
+                if (c == '"') in_double = false;
+                continue;
+            }
+            if (c == '\'') {
+                in_single = true;
+            } else if (c == '"') {
+                in_double = true;
+            } else if (c == ' ' or c == '\t' or c == '#' or c == ';' or c == '(') {
+                break;
+            }
+        }
+
+        const tok = line[tok_start..pos];
+        if (tok.len == 0) break;
+
+        if (!end_of_opts and std.mem.eql(u8, tok, "--")) {
+            end_of_opts = true;
+            continue;
+        }
+        if (!end_of_opts and tok.len > 1 and tok[0] == '-') {
+            if (tok[1] == '-') {
+                if (std.mem.eql(u8, tok, "--query") or
+                    std.mem.eql(u8, tok, "--erase") or
+                    std.mem.eql(u8, tok, "--names") or
+                    std.mem.eql(u8, tok, "--show") or
+                    std.mem.eql(u8, tok, "--help") or
+                    std.mem.eql(u8, tok, "--version"))
+                {
+                    return null;
+                }
+            } else {
+                for (tok[1..]) |ch| {
+                    if (ch == 'q' or ch == 'e' or ch == 'n' or ch == 'S' or ch == 'h' or ch == 'v') {
+                        return null;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (!isIdentStart(tok[0])) return null;
+        var k: usize = 1;
+        while (k < tok.len and isIdentContinue(tok[k])) : (k += 1) {}
+        if (k == tok.len or tok[k] == '[') {
+            return tok[0..k];
+        }
+        return null;
     }
+    return null;
+}
+
+pub const NuVarInfo = struct {
+    name: []const u8,
+    is_env: bool,
+};
+
+pub fn parseNuVarAssignment(raw_line: []const u8) ?NuVarInfo {
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (line.len == 0 or std.ascii.isWhitespace(line[0])) return null;
+
+    if (std.mem.startsWith(u8, line, "$env.")) {
+        const start = "$env.".len;
+        if (start >= line.len or !isIdentStart(line[start])) return null;
+        var end = start + 1;
+        while (end < line.len and isNuIdentContinue(line[end])) : (end += 1) {}
+        const rest = std.mem.trimStart(u8, line[end..], " \t");
+        if (rest.len > 0 and rest[0] == '=' and (rest.len == 1 or rest[1] != '=')) {
+            return .{ .name = line[start..end], .is_env = true };
+        }
+        if (rest.len > 1 and rest[0] == '+' and rest[1] == '=') {
+            return .{ .name = line[start..end], .is_env = true };
+        }
+        return null;
+    }
+
+    const kw_len: usize = if (hasKeywordPrefix(line, "let") or hasKeywordPrefix(line, "mut"))
+        3
+    else if (hasKeywordPrefix(line, "const"))
+        5
+    else
+        return null;
+
+    var pos = kw_len;
+    while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) : (pos += 1) {}
+    if (pos < line.len and line[pos] == '$') pos += 1;
+    if (pos >= line.len or !isIdentStart(line[pos])) return null;
+
+    var end = pos + 1;
+    while (end < line.len and isNuIdentContinue(line[end])) : (end += 1) {}
+    const name = line[pos..end];
+
+    var i = end;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+
+    if (i < line.len and line[i] == ':') {
+        i += 1;
+        var angle_depth: usize = 0;
+        var bracket_depth: usize = 0;
+        var brace_depth: usize = 0;
+        var paren_depth: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (angle_depth == 0 and bracket_depth == 0 and brace_depth == 0 and paren_depth == 0) {
+                if (c == '=') break;
+                if (c == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1]))) return null;
+            }
+            switch (c) {
+                '<' => angle_depth += 1,
+                '>' => if (angle_depth > 0) {
+                    angle_depth -= 1;
+                },
+                '[' => bracket_depth += 1,
+                ']' => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                '{' => brace_depth += 1,
+                '}' => if (brace_depth > 0) {
+                    brace_depth -= 1;
+                },
+                '(' => paren_depth += 1,
+                ')' => if (paren_depth > 0) {
+                    paren_depth -= 1;
+                },
+                else => {},
+            }
+        }
+    }
+
+    if (i < line.len and line[i] == '=' and (i + 1 >= line.len or line[i + 1] != '=')) {
+        return .{ .name = name, .is_env = false };
+    }
+    return null;
+}
+
+pub fn isVarAssignmentForShell(shell_kind: ShellKind, line: []const u8) bool {
+    if (line.len == 0 or std.ascii.isWhitespace(line[0])) return false;
+    if (parseLashShellLine(line) != null) return false;
+    return switch (shell_kind) {
+        .bash_like => isBashVarAssignment(line),
+        .posix_sh => isSimpleAssignment(line) or hasKeywordPrefix(line, "export") or hasKeywordPrefix(line, "readonly"),
+        .fish => parseFishSetVarName(line) != null or hasKeywordPrefix(line, "export"),
+        .nu => parseNuVarAssignment(line) != null,
+    };
+}
+
+pub fn isSectionHeaderForShell(shell_kind: ShellKind, line: []const u8) bool {
+    if (line.len == 0 or std.ascii.isWhitespace(line[0]) or line[0] == '#') return false;
+    if (parseLashShellLine(line) != null) return false;
+    if (isVarAssignmentForShell(shell_kind, line)) return false;
+    const trimmed = std.mem.trimEnd(u8, line, " \t\r");
+    return trimmed.len > 1 and trimmed[trimmed.len - 1] == ':';
+}
+
+pub fn isSectionHeader(line: []const u8) bool {
+    return isSectionHeaderForShell(.bash_like, line);
+}
+
+const BashMultilineState = struct {
+    const Context = enum {
+        double_quote,
+        paren,
+        backtick,
+    };
+
+    in_single_quote: bool = false,
+    in_dollar_single_quote: bool = false,
+    escaped_newline: bool = false,
+    stack: [64]Context = undefined,
+    stack_len: usize = 0,
+
+    fn push(self: *BashMultilineState, ctx: Context) void {
+        if (self.stack_len < self.stack.len) {
+            self.stack[self.stack_len] = ctx;
+            self.stack_len += 1;
+        }
+    }
+
+    fn top(self: *const BashMultilineState) ?Context {
+        if (self.stack_len == 0) return null;
+        return self.stack[self.stack_len - 1];
+    }
+
+    fn pop(self: *BashMultilineState) void {
+        if (self.stack_len > 0) {
+            self.stack_len -= 1;
+        }
+    }
+
+    pub fn feedLine(self: *BashMultilineState, raw_line: []const u8) void {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        var escaped = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (self.in_single_quote) {
+                if (c == '\'') self.in_single_quote = false;
+                continue;
+            }
+            if (self.in_dollar_single_quote) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '\'') self.in_dollar_single_quote = false;
+                continue;
+            }
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+
+            if (self.top()) |ctx| {
+                switch (ctx) {
+                    .double_quote => {
+                        if (c == '"') {
+                            self.pop();
+                        } else if (c == '`') {
+                            self.push(.backtick);
+                        } else if (c == '$' and i + 1 < line.len and line[i + 1] == '(') {
+                            self.push(.paren);
+                            i += 1;
+                        }
+                        continue;
+                    },
+                    .backtick => {
+                        if (c == '`') self.pop();
+                        continue;
+                    },
+                    .paren => {},
+                }
+            }
+
+            if (c == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1]) or line[i - 1] == '(' or line[i - 1] == ';')) {
+                break;
+            }
+            if (c == '$' and i + 1 < line.len and line[i + 1] == '\'') {
+                self.in_dollar_single_quote = true;
+                i += 1;
+            } else if (c == '\'') {
+                self.in_single_quote = true;
+            } else if (c == '"') {
+                self.push(.double_quote);
+            } else if (c == '`') {
+                self.push(.backtick);
+            } else if (c == '$' and i + 1 < line.len and line[i + 1] == '(') {
+                self.push(.paren);
+                i += 1;
+            } else if (c == '(') {
+                self.push(.paren);
+            } else if (c == ')' and self.top() == .paren) {
+                self.pop();
+            }
+        }
+        self.escaped_newline = escaped and !self.in_single_quote and !self.in_dollar_single_quote;
+    }
+
+    pub fn continues(self: *const BashMultilineState) bool {
+        return self.in_single_quote or self.in_dollar_single_quote or self.stack_len > 0 or self.escaped_newline;
+    }
+};
+
+const FishMultilineState = struct {
+    in_single_quote: bool = false,
+    in_double_quote: bool = false,
+    paren_depth: usize = 0,
+    escaped_newline: bool = false,
+
+    pub fn feedLine(self: *FishMultilineState, raw_line: []const u8) void {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        var escaped = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (self.in_single_quote) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\' and i + 1 < line.len and (line[i + 1] == '\'' or line[i + 1] == '\\')) {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '\'') self.in_single_quote = false;
+                continue;
+            }
+            if (self.in_double_quote) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '"') self.in_double_quote = false;
+                continue;
+            }
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1]) or line[i - 1] == '(' or line[i - 1] == ';')) {
+                break;
+            }
+            if (c == '\'') {
+                self.in_single_quote = true;
+            } else if (c == '"') {
+                self.in_double_quote = true;
+            } else if (c == '(') {
+                self.paren_depth += 1;
+            } else if (c == ')' and self.paren_depth > 0) {
+                self.paren_depth -= 1;
+            }
+        }
+        self.escaped_newline = escaped and !self.in_single_quote;
+    }
+
+    pub fn continues(self: *const FishMultilineState) bool {
+        return self.in_single_quote or self.in_double_quote or self.paren_depth > 0 or self.escaped_newline;
+    }
+};
+
+const NuMultilineState = struct {
+    const Delim = enum { paren, bracket, brace };
+
+    in_single_quote: bool = false,
+    in_double_quote: bool = false,
+    in_backtick: bool = false,
+    escaped_newline: bool = false,
+    stack: [64]Delim = undefined,
+    stack_len: usize = 0,
+
+    fn push(self: *NuMultilineState, d: Delim) void {
+        if (self.stack_len < self.stack.len) {
+            self.stack[self.stack_len] = d;
+            self.stack_len += 1;
+        }
+    }
+
+    fn popMatching(self: *NuMultilineState, d: Delim) void {
+        if (self.stack_len > 0 and self.stack[self.stack_len - 1] == d) {
+            self.stack_len -= 1;
+        }
+    }
+
+    pub fn feedLine(self: *NuMultilineState, raw_line: []const u8) void {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        var escaped = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (self.in_single_quote) {
+                if (c == '\'') self.in_single_quote = false;
+                continue;
+            }
+            if (self.in_backtick) {
+                if (c == '`') self.in_backtick = false;
+                continue;
+            }
+            if (self.in_double_quote) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (c == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (c == '"') self.in_double_quote = false;
+                continue;
+            }
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '#' and (i == 0 or std.ascii.isWhitespace(line[i - 1]) or line[i - 1] == '(' or line[i - 1] == '[' or line[i - 1] == '{' or line[i - 1] == ';')) {
+                break;
+            }
+            switch (c) {
+                '\'' => self.in_single_quote = true,
+                '`' => self.in_backtick = true,
+                '"' => self.in_double_quote = true,
+                '(' => self.push(.paren),
+                ')' => self.popMatching(.paren),
+                '[' => self.push(.bracket),
+                ']' => self.popMatching(.bracket),
+                '{' => self.push(.brace),
+                '}' => self.popMatching(.brace),
+                else => {},
+            }
+        }
+        self.escaped_newline = escaped and !self.in_single_quote and !self.in_backtick;
+    }
+
+    pub fn continues(self: *const NuMultilineState) bool {
+        return self.in_single_quote or self.in_double_quote or self.in_backtick or self.stack_len > 0 or self.escaped_newline;
+    }
+};
+
+const ShellMultilineState = union(enum) {
+    bash: BashMultilineState,
+    fish: FishMultilineState,
+    nu: NuMultilineState,
+
+    pub fn init(shell_kind: ShellKind) ShellMultilineState {
+        return switch (shell_kind) {
+            .bash_like, .posix_sh => .{ .bash = .{} },
+            .fish => .{ .fish = .{} },
+            .nu => .{ .nu = .{} },
+        };
+    }
+
+    pub fn feedLine(self: *ShellMultilineState, raw_line: []const u8) void {
+        switch (self.*) {
+            .bash => |*s| s.feedLine(raw_line),
+            .fish => |*s| s.feedLine(raw_line),
+            .nu => |*s| s.feedLine(raw_line),
+        }
+    }
+
+    pub fn continues(self: *const ShellMultilineState) bool {
+        return switch (self.*) {
+            .bash => |*s| s.continues(),
+            .fish => |*s| s.continues(),
+            .nu => |*s| s.continues(),
+        };
+    }
+};
+
+pub fn splitAtIndentedLines(allocator: std.mem.Allocator, input: []const u8) ![]const []const u8 {
+    return splitAtIndentedLinesForShell(allocator, .bash_like, input);
+}
+
+pub fn splitAtIndentedLinesForShell(
+    allocator: std.mem.Allocator,
+    shell_kind: ShellKind,
+    input: []const u8,
+) ![]const []const u8 {
+    const BlockKind = enum {
+        none,
+        section,
+        global_var,
+    };
+
+    var parts: std.ArrayList([]const u8) = .empty;
+    errdefer parts.deinit(allocator);
+
+    var state: BlockKind = .none;
+    var block_start: usize = 0;
+    var block_end: usize = 0;
+    var multiline = ShellMultilineState.init(shell_kind);
+
+    var lines = std.mem.splitScalar(u8, input, '\n');
+    while (lines.next()) |line| {
+        const line_start = @intFromPtr(line.ptr) - @intFromPtr(input.ptr);
+        const line_no_cr = std.mem.trimEnd(u8, line, "\r");
+        const line_end = line_start + line_no_cr.len;
+
+        if (state == .global_var) {
+            multiline.feedLine(line_no_cr);
+            block_end = line_end;
+            if (!multiline.continues()) {
+                try parts.append(allocator, input[block_start..block_end]);
+                state = .none;
+            }
+            continue;
+        }
+
+        const is_blank = std.mem.trim(u8, line_no_cr, " \t").len == 0;
+
+        if (state == .section) {
+            if (is_blank) {
+                continue;
+            }
+            if (std.ascii.isWhitespace(line_no_cr[0])) {
+                block_end = line_end;
+                continue;
+            }
+            try parts.append(allocator, input[block_start..block_end]);
+            state = .none;
+        }
+
+        if (is_blank or std.ascii.isWhitespace(line_no_cr[0]) or line_no_cr[0] == '#') {
+            continue;
+        }
+
+        if (parseLashShellLine(line_no_cr) != null) {
+            continue;
+        }
+
+        if (isVarAssignmentForShell(shell_kind, line_no_cr)) {
+            multiline = ShellMultilineState.init(shell_kind);
+            multiline.feedLine(line_no_cr);
+            if (multiline.continues()) {
+                state = .global_var;
+                block_start = line_start;
+                block_end = line_end;
+            } else {
+                try parts.append(allocator, input[line_start..line_end]);
+            }
+        } else if (isSectionHeaderForShell(shell_kind, line_no_cr)) {
+            state = .section;
+            block_start = line_start;
+            block_end = line_end;
+        }
+    }
+
+    if (state != .none) {
+        try parts.append(allocator, input[block_start..block_end]);
+    }
+
     return try parts.toOwnedSlice(allocator);
+}
+
+pub const ParsedLashfile = struct {
+    sections: std.StringHashMap([]const u8),
+    globals: std.StringArrayHashMapUnmanaged([]const u8),
+    globals_script: []const u8,
+
+    pub fn deinit(self: *ParsedLashfile, allocator: std.mem.Allocator) void {
+        freeMap(allocator, &self.sections);
+        var it = self.globals.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
+        self.globals.deinit(allocator);
+        allocator.free(self.globals_script);
+    }
+};
+
+pub fn extractGlobalVarNames(
+    allocator: std.mem.Allocator,
+    raw_line: []const u8,
+    out: *std.ArrayList([]const u8),
+) !void {
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (isSimpleAssignment(line)) {
+        var i: usize = 1;
+        while (i < line.len and isIdentContinue(line[i])) : (i += 1) {}
+        try out.append(allocator, line[0..i]);
+        return;
+    }
+
+    const keywords = [_][]const u8{ "export", "readonly", "declare", "typeset" };
+    var pos: usize = 0;
+    for (keywords) |kw| {
+        if (hasKeywordPrefix(line, kw)) {
+            pos = kw.len;
+            break;
+        }
+    }
+    if (pos == 0) return;
+
+    while (pos < line.len) {
+        while (pos < line.len and (line[pos] == ' ' or line[pos] == '\t')) : (pos += 1) {}
+        if (pos >= line.len or line[pos] == '#' or line[pos] == ';') break;
+
+        const tok_start = pos;
+        var in_single = false;
+        var in_double = false;
+        var escaped = false;
+        var hit_paren = false;
+
+        while (pos < line.len) : (pos += 1) {
+            const c = line[pos];
+            if (in_single) {
+                if (c == '\'') in_single = false;
+                continue;
+            }
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (in_double) {
+                if (c == '"') in_double = false;
+                continue;
+            }
+            if (c == '\'') {
+                in_single = true;
+            } else if (c == '"') {
+                in_double = true;
+            } else if (c == '(') {
+                hit_paren = true;
+                pos += 1;
+                break;
+            } else if (c == ' ' or c == '\t' or c == '#' or c == ';') {
+                break;
+            }
+        }
+
+        const tok = line[tok_start..pos];
+        if (tok.len == 0) break;
+        if (tok[0] == '-' or tok[0] == '+') {
+            if (hit_paren) break;
+            continue;
+        }
+        if (isIdentStart(tok[0])) {
+            var k: usize = 1;
+            while (k < tok.len and isIdentContinue(tok[k])) : (k += 1) {}
+            if (k == tok.len or tok[k] == '=' or tok[k] == '[' or (k + 1 < tok.len and tok[k] == '+' and tok[k + 1] == '=')) {
+                try out.append(allocator, tok[0..k]);
+            }
+        }
+        if (hit_paren) break;
+    }
+}
+
+pub fn extractGlobalVarNamesForShell(
+    allocator: std.mem.Allocator,
+    shell_kind: ShellKind,
+    raw_line: []const u8,
+    out: *std.ArrayList([]const u8),
+) !void {
+    switch (shell_kind) {
+        .bash_like, .posix_sh => try extractGlobalVarNames(allocator, raw_line, out),
+        .fish => {
+            if (parseFishSetVarName(raw_line)) |name| {
+                try out.append(allocator, name);
+            } else {
+                try extractGlobalVarNames(allocator, raw_line, out);
+            }
+        },
+        .nu => {
+            if (parseNuVarAssignment(raw_line)) |info| {
+                try out.append(allocator, info.name);
+            }
+        },
+    }
+}
+
+pub fn parseLashfile(
+    allocator: std.mem.Allocator,
+    segments: []const []const u8,
+) !ParsedLashfile {
+    return parseLashfileForShell(allocator, .bash_like, segments);
+}
+
+pub fn parseLashfileForShell(
+    allocator: std.mem.Allocator,
+    shell_kind: ShellKind,
+    segments: []const []const u8,
+) !ParsedLashfile {
+    var map = std.StringHashMap([]const u8).init(allocator);
+    errdefer freeMap(allocator, &map);
+
+    var globals_map: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    errdefer {
+        var it = globals_map.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            allocator.free(entry.value_ptr.*);
+        }
+        globals_map.deinit(allocator);
+    }
+
+    var globals: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (globals.items) |g| allocator.free(g);
+        globals.deinit(allocator);
+    }
+
+    const RawSection = struct {
+        key_slice: []const u8,
+        body: []const u8,
+    };
+    var raw_sections: std.ArrayList(RawSection) = .empty;
+    defer {
+        for (raw_sections.items) |sec| allocator.free(sec.body);
+        raw_sections.deinit(allocator);
+    }
+
+    for (segments) |segment| {
+        const trimmed_seg = std.mem.trim(u8, segment, "\n\r");
+        if (trimmed_seg.len == 0) continue;
+
+        var line_it = std.mem.splitScalar(u8, trimmed_seg, '\n');
+        const first_line = line_it.first();
+
+        if (isSectionHeaderForShell(shell_kind, first_line)) {
+            const header_trimmed = std.mem.trimEnd(u8, first_line, " \t\r");
+            const key_slice = header_trimmed[0 .. header_trimmed.len - 1];
+            const rest_start = trimmed_seg[first_line.len..];
+            const value_slice = std.mem.trimStart(u8, rest_start, "\n\r\t ");
+            const stripped = try stripCommonIndent(allocator, value_slice);
+            errdefer allocator.free(stripped);
+            try raw_sections.append(allocator, .{
+                .key_slice = key_slice,
+                .body = stripped,
+            });
+        } else if (isVarAssignmentForShell(shell_kind, first_line)) {
+            const normalized = try stripCarriageReturns(allocator, trimmed_seg);
+            errdefer allocator.free(normalized);
+            try globals.append(allocator, normalized);
+
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(allocator);
+            try extractGlobalVarNamesForShell(allocator, shell_kind, first_line, &names);
+            for (names.items) |name| {
+                if (globals_map.getPtr(name)) |existing| {
+                    const combined = try std.mem.join(allocator, "\n", &.{ existing.*, normalized });
+                    allocator.free(existing.*);
+                    existing.* = combined;
+                } else {
+                    const key_copy = try allocator.dupe(u8, name);
+                    errdefer allocator.free(key_copy);
+                    const val_copy = try allocator.dupe(u8, normalized);
+                    errdefer allocator.free(val_copy);
+                    try globals_map.put(allocator, key_copy, val_copy);
+                }
+            }
+        }
+    }
+
+    const globals_text = try std.mem.join(allocator, "\n", globals.items);
+    errdefer allocator.free(globals_text);
+
+    for (raw_sections.items) |sec| {
+        const final_value = if (globals_text.len == 0)
+            try allocator.dupe(u8, sec.body)
+        else if (sec.body.len == 0)
+            try allocator.dupe(u8, globals_text)
+        else
+            try std.mem.join(allocator, "\n", &.{ globals_text, sec.body });
+        errdefer allocator.free(final_value);
+
+        const key_copy = try allocator.dupe(u8, sec.key_slice);
+        errdefer allocator.free(key_copy);
+
+        if (try map.fetchPut(key_copy, final_value)) |old| {
+            allocator.free(old.key);
+            allocator.free(old.value);
+        }
+    }
+
+    return ParsedLashfile{
+        .sections = map,
+        .globals = globals_map,
+        .globals_script = globals_text,
+    };
 }
 
 pub fn parseEntries(
     allocator: std.mem.Allocator,
     segments: []const []const u8,
 ) !std.StringHashMap([]const u8) {
-    var map = std.StringHashMap([]const u8).init(allocator);
-    for (segments) |segment| {
-        var lines = std.mem.tokenizeScalar(u8, segment, '\n');
-        const key_start = lines.next() orelse continue; // skip empty segments
-        const key_slice = key_start[0 .. key_start.len - 1];
-        const rest_start = segment[key_start.len..];
-        const value_slice = std.mem.trimStart(u8, rest_start, "\n\t ");
-        const stripped = try stripCommonIndent(allocator, value_slice);
-        const key_copy = try allocator.dupe(u8, key_slice);
-        const value_copy = try allocator.dupe(u8, stripped);
-        allocator.free(stripped);
-        try map.put(key_copy, value_copy);
+    var parsed = try parseLashfile(allocator, segments);
+    var it = parsed.globals.iterator();
+    while (it.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        allocator.free(entry.value_ptr.*);
     }
-    return map;
+    parsed.globals.deinit(allocator);
+    allocator.free(parsed.globals_script);
+    return parsed.sections;
+}
+
+fn isNuEnvGlobal(var_def: []const u8, var_name: []const u8) bool {
+    var is_env = false;
+    var lines = std.mem.splitScalar(u8, var_def, '\n');
+    while (lines.next()) |line| {
+        if (parseNuVarAssignment(line)) |info| {
+            if (std.mem.eql(u8, info.name, var_name)) {
+                is_env = info.is_env;
+            }
+        }
+    }
+    return is_env;
+}
+
+pub fn constructGlobalPrintBody(
+    allocator: std.mem.Allocator,
+    globals_script: []const u8,
+    var_name: []const u8,
+) ![]const u8 {
+    return constructGlobalPrintBodyForShell(allocator, .bash_like, globals_script, var_name, "");
+}
+
+pub fn constructGlobalPrintBodyForShell(
+    allocator: std.mem.Allocator,
+    shell_kind: ShellKind,
+    globals_script: []const u8,
+    var_name: []const u8,
+    var_def: []const u8,
+) ![]const u8 {
+    return switch (shell_kind) {
+        .bash_like => std.fmt.allocPrint(allocator, "{s}\nprintf '%s\\n' \"${{{s}[@]}}\"", .{ globals_script, var_name }),
+        .posix_sh => std.fmt.allocPrint(allocator, "{s}\nprintf '%s\\n' \"${{{s}}}\"", .{ globals_script, var_name }),
+        .fish => std.fmt.allocPrint(allocator, "{s}\nprintf '%s\\n' ${s}", .{ globals_script, var_name }),
+        .nu => if (isNuEnvGlobal(var_def, var_name))
+            std.fmt.allocPrint(allocator, "{s}\nprint $env.{s}", .{ globals_script, var_name })
+        else
+            std.fmt.allocPrint(allocator, "{s}\nprint ${s}", .{ globals_script, var_name }),
+    };
+}
+
+fn stripCarriageReturns(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\r') == null) {
+        return allocator.dupe(u8, text);
+    }
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var slices: std.ArrayList([]const u8) = .empty;
+    defer slices.deinit(allocator);
+    while (lines.next()) |line| {
+        try slices.append(allocator, std.mem.trimEnd(u8, line, "\r"));
+    }
+    return std.mem.join(allocator, "\n", slices.items);
 }
 
 pub fn printMap(map: *std.StringHashMap([]const u8)) void {
@@ -181,20 +1287,63 @@ pub fn freeMap(allocator: std.mem.Allocator, map: *std.StringHashMap([]const u8)
 }
 
 fn stripCommonIndent(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (text.len == 0) return allocator.dupe(u8, "");
     var lines = std.mem.splitScalar(u8, text, '\n');
     var slices: std.ArrayList([]const u8) = .empty;
     defer slices.deinit(allocator);
     while (lines.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, "\t ");
+        const no_cr = std.mem.trimEnd(u8, line, "\r");
+        const trimmed = std.mem.trimStart(u8, no_cr, "\t ");
         try slices.append(allocator, trimmed);
     }
     return std.mem.join(allocator, "\n", slices.items);
 }
 
 pub fn constructShellFile(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const header = "#!/bin/bash\n\n";
-    const parts: [2][]const u8 = .{ header, text };
-    return try std.mem.join(allocator, "", &parts);
+    return constructShellFileForShell(allocator, default_shell, text);
+}
+
+pub fn constructShellFileForShell(
+    allocator: std.mem.Allocator,
+    shell_spec: []const u8,
+    text: []const u8,
+) ![]const u8 {
+    const trimmed = blk: {
+        const s = std.mem.trim(u8, shell_spec, " \t");
+        break :blk if (s.len > 0) s else default_shell;
+    };
+
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    const first_tok = it.next().?;
+    const second_tok = it.next();
+    const third_tok = it.next();
+
+    if (std.mem.indexOfScalar(u8, first_tok, '/') != null) {
+        if (second_tok == null) {
+            return std.fmt.allocPrint(allocator, "#!{s}\n\n{s}", .{ first_tok, text });
+        }
+        if (std.mem.eql(u8, std.fs.path.basename(first_tok), "env") and third_tok != null and !std.mem.eql(u8, second_tok.?, "-S")) {
+            const rest = std.mem.trimStart(u8, trimmed[first_tok.len..], " \t");
+            return std.fmt.allocPrint(allocator, "#!{s} -S {s}\n\n{s}", .{ first_tok, rest, text });
+        }
+        return std.fmt.allocPrint(allocator, "#!{s}\n\n{s}", .{ trimmed, text });
+    }
+
+    if (std.mem.eql(u8, first_tok, "env")) {
+        const rest = std.mem.trimStart(u8, trimmed["env".len..], " \t");
+        if (rest.len == 0) {
+            return std.fmt.allocPrint(allocator, "#!/usr/bin/env {s}\n\n{s}", .{ default_shell, text });
+        }
+        if (third_tok != null and !std.mem.eql(u8, second_tok.?, "-S")) {
+            return std.fmt.allocPrint(allocator, "#!/usr/bin/env -S {s}\n\n{s}", .{ rest, text });
+        }
+        return std.fmt.allocPrint(allocator, "#!/usr/bin/env {s}\n\n{s}", .{ rest, text });
+    }
+
+    if (second_tok == null) {
+        return std.fmt.allocPrint(allocator, "#!/usr/bin/env {s}\n\n{s}", .{ first_tok, text });
+    }
+    return std.fmt.allocPrint(allocator, "#!/usr/bin/env -S {s}\n\n{s}", .{ trimmed, text });
 }
 
 const TempFile = struct {
@@ -262,8 +1411,31 @@ const TempFile = struct {
 };
 
 pub fn runShellFile(io: std.Io, path: [:0]const u8) !u8 {
+    return runShellFileForShell(std.heap.page_allocator, io, default_shell, path);
+}
+
+pub fn runShellFileForShell(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    shell_spec: []const u8,
+    path: [:0]const u8,
+) !u8 {
+    const trimmed = blk: {
+        const s = std.mem.trim(u8, shell_spec, " \t");
+        break :blk if (s.len > 0) s else default_shell;
+    };
+
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    defer argv_list.deinit(allocator);
+
+    var it = std.mem.tokenizeAny(u8, trimmed, " \t");
+    while (it.next()) |tok| {
+        try argv_list.append(allocator, tok);
+    }
+    try argv_list.append(allocator, path);
+
     var child = try std.process.spawn(io, .{
-        .argv = &[_][]const u8{ "/bin/bash", path },
+        .argv = argv_list.items,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -280,13 +1452,20 @@ pub fn runShellFile(io: std.Io, path: [:0]const u8) !u8 {
 
 pub fn printHelp() void {
     const helpMsg =
-        \\Usage: lash <section>|<command>
+        \\Usage: lash [-s|--shell <shell>] <section>|<global>|<command>
+        \\Options:
+        \\ -s, --shell <shell> : shell to execute tasks with (default: bash).
+        \\                       Overrides LASH_SHELL in lashfile and environment.
+        \\                       Examples: bash, zsh, ksh, dash, sh, fish, nu
+        \\ -h, --help          : show this help message
+        \\
         \\Available commands:
-        \\ sections        : print the sections from your lashfile
-        \\ completions     : prints the shell script to enable
-        \\                    tab completions for your lash sections.
-        \\ print <section> : prints the bash code from the specified
-        \\                    section; does not execute anything.
+        \\ sections            : print the sections from your lashfile
+        \\ globals             : print the global variables from your lashfile
+        \\ completions         : prints the shell script to enable
+        \\                        tab completions for your lashfile.
+        \\ print <name>        : prints the shell code from the specified
+        \\                        section or global; does not execute anything.
         \\
     ;
     std.debug.print("{s}\n", .{helpMsg});
@@ -297,19 +1476,61 @@ pub fn printCompletionScript(init: std.process.Init) !void {
         \\# Place this script inside a file named 'lash'.
         \\# It should be located alongside your other bash completion scripts.
         \\
-        \\# Completions for labeled bash
+        \\# Completions for lash
         \\_lash()
         \\{
-        \\  local dynamic_sections=$(lash sections 2>/dev/null)
-        \\  if [ "${COMP_CWORD}" == "2" ] && [ "${COMP_WORDS[1]}" == "print" ]; then
-        \\    COMPREPLY=($(compgen -W "${dynamic_sections}" -- "${COMP_WORDS[2]}"))
+        \\  local lash_cmd="${COMP_WORDS[0]:-lash}"
+        \\  local cur="${COMP_WORDS[COMP_CWORD]}"
+        \\  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+        \\  if [ "${prev}" == "-s" ] || [ "${prev}" == "--shell" ]; then
+        \\    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu" -- "${cur}"))
         \\    return
         \\  fi
-        \\  if [ "${COMP_CWORD}" != "1" ]; then
+        \\  if [[ "${cur}" == --shell=* ]]; then
+        \\    local prefix="${cur#--shell=}"
+        \\    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu" -- "${prefix}"))
         \\    return
         \\  fi
-        \\  local static_commands="sections completions print"
-        \\  COMPREPLY=($(compgen -W "${dynamic_sections} ${static_commands}" -- "${COMP_WORDS[1]}"))
+        \\  local shell_args=()
+        \\  local pos_words=()
+        \\  local pos_cword=0
+        \\  local i=1
+        \\  while [ "${i}" -lt "${#COMP_WORDS[@]}" ]; do
+        \\    local w="${COMP_WORDS[i]}"
+        \\    if [ "${w}" == "-s" ] || [ "${w}" == "--shell" ]; then
+        \\      if [ "$((i + 1))" -lt "${#COMP_WORDS[@]}" ] && [ "$((i + 1))" -ne "${COMP_CWORD}" ]; then
+        \\        shell_args=("-s" "${COMP_WORDS[i+1]}")
+        \\      fi
+        \\      i=$((i + 2))
+        \\      continue
+        \\    elif [[ "${w}" == --shell=* ]]; then
+        \\      if [ "${i}" -ne "${COMP_CWORD}" ]; then
+        \\        shell_args=("${w}")
+        \\      fi
+        \\      i=$((i + 1))
+        \\      continue
+        \\    fi
+        \\    if [ "${i}" -eq "${COMP_CWORD}" ]; then
+        \\      pos_cword="${#pos_words[@]}"
+        \\    fi
+        \\    pos_words+=("${w}")
+        \\    i=$((i + 1))
+        \\  done
+        \\  local dynamic_sections=$("${lash_cmd}" "${shell_args[@]}" sections 2>/dev/null)
+        \\  local dynamic_globals=$("${lash_cmd}" "${shell_args[@]}" globals 2>/dev/null)
+        \\  if [ "${pos_cword}" == "1" ] && [ "${pos_words[0]}" == "print" ]; then
+        \\    COMPREPLY=($(compgen -W "${dynamic_sections} ${dynamic_globals}" -- "${cur}"))
+        \\    return
+        \\  fi
+        \\  if [ "${pos_cword}" != "0" ]; then
+        \\    return
+        \\  fi
+        \\  local static_commands="sections globals completions print help"
+        \\  if [[ "${cur}" == -* ]]; then
+        \\    COMPREPLY=($(compgen -W "-s --shell -h --help" -- "${cur}"))
+        \\    return
+        \\  fi
+        \\  COMPREPLY=($(compgen -W "${dynamic_sections} ${dynamic_globals} ${static_commands}" -- "${cur}"))
         \\} &&
         \\  complete -F _lash lash
     ;
@@ -324,15 +1545,25 @@ pub fn println(init: std.process.Init, text: []const u8) !void {
     try stdout.flush();
 }
 
-pub fn printSection(init: std.process.Init, args: []const [:0]const u8, entries: std.StringHashMap([]const u8)) !void {
-    var it = entries.iterator();
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, args[2], entry.key_ptr.*)) {
-            try println(init, entry.value_ptr.*);
-            return;
-        }
+pub fn printTarget(init: std.process.Init, args: []const [:0]const u8, parsed: ParsedLashfile) !void {
+    const target_name = if (args.len >= 3) args[2] else null;
+    try printTargetName(init, target_name, parsed);
+}
+
+pub fn printTargetName(init: std.process.Init, target_name: ?[]const u8, parsed: ParsedLashfile) !void {
+    const name = target_name orelse {
+        printHelp();
+        return;
+    };
+    if (parsed.sections.get(name)) |val| {
+        try println(init, val);
+        return;
     }
-    std.debug.print("Section '{s}' not found.\n", .{args[2]});
+    if (parsed.globals.get(name)) |val| {
+        try println(init, val);
+        return;
+    }
+    std.debug.print("Section or global '{s}' not found.\n", .{name});
 }
 
 test "runShellFile handles signal-terminated child and cleans up temp file" {
@@ -387,4 +1618,524 @@ test "splitAtIndentedLines and parseEntries parse multiple sections" {
 
     try std.testing.expectEqualStrings("echo \"one\"", entries.get("first").?);
     try std.testing.expectEqualStrings("echo \"two: colon\"\necho \"three\"", entries.get("second").?);
+}
+
+test "global variables are prepended to all sections and excluded from section keys" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "GREETING=\"Hello\"\n" ++
+        "TARGET=world\n\n" ++
+        "hello:\n" ++
+        "\techo \"$GREETING $TARGET\"\n\n" ++
+        "bye:\n" ++
+        "\techo \"Goodbye $TARGET\"\n";
+
+    const segments = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(segments);
+
+    var entries = try parseEntries(allocator, segments);
+    defer freeMap(allocator, &entries);
+
+    try std.testing.expectEqual(@as(usize, 2), entries.count());
+    try std.testing.expectEqualStrings(
+        "GREETING=\"Hello\"\nTARGET=world\necho \"$GREETING $TARGET\"",
+        entries.get("hello").?,
+    );
+    try std.testing.expectEqualStrings(
+        "GREETING=\"Hello\"\nTARGET=world\necho \"Goodbye $TARGET\"",
+        entries.get("bye").?,
+    );
+}
+
+test "global variables anywhere unindented and containing colons are handled properly" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\# Top-level comment
+        \\URL="http://localhost:8080"
+        \\PATH_PREFIX=/opt/custom/bin:
+        \\
+        \\first:
+        \\    LOCAL_ONLY="scoped"
+        \\    echo "$URL $LOCAL_ONLY"
+        \\
+        \\export IMAGE=alpine:3.20
+        \\readonly RETRIES=3
+        \\
+        \\second:
+        \\    echo "$IMAGE $RETRIES"
+        \\
+        \\FINAL_FLAG+=--verbose
+        \\
+    ;
+
+    const segments = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(segments);
+
+    var entries = try parseEntries(allocator, segments);
+    defer freeMap(allocator, &entries);
+
+    try std.testing.expectEqual(@as(usize, 2), entries.count());
+
+    const expected_globals =
+        \\URL="http://localhost:8080"
+        \\PATH_PREFIX=/opt/custom/bin:
+        \\export IMAGE=alpine:3.20
+        \\readonly RETRIES=3
+        \\FINAL_FLAG+=--verbose
+    ;
+
+    try std.testing.expectEqualStrings(
+        expected_globals ++ "\nLOCAL_ONLY=\"scoped\"\necho \"$URL $LOCAL_ONLY\"",
+        entries.get("first").?,
+    );
+    try std.testing.expectEqualStrings(
+        expected_globals ++ "\necho \"$IMAGE $RETRIES\"",
+        entries.get("second").?,
+    );
+}
+
+test "multiline bash global variables preserve formatting and indentation" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "ITEMS=(\n" ++
+        "\t\"alpha:1\"\n" ++
+        "\t\"beta:2\"\n" ++
+        ")\n" ++
+        "BANNER=\"line one\n" ++
+        "  indented line two\"\n" ++
+        "CONTINUED=\"--one \\\n" ++
+        "\t--two\"\n" ++
+        "NESTED=\"$(echo \"inner (paren)\")\"\n\n" ++
+        "run:\n" ++
+        "\techo \"${ITEMS[0]}\" \"$BANNER\" \"$CONTINUED\" \"$NESTED\"\n";
+
+    const segments = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(segments);
+
+    var entries = try parseEntries(allocator, segments);
+    defer freeMap(allocator, &entries);
+
+    try std.testing.expectEqual(@as(usize, 1), entries.count());
+    const expected =
+        "ITEMS=(\n" ++
+        "\t\"alpha:1\"\n" ++
+        "\t\"beta:2\"\n" ++
+        ")\n" ++
+        "BANNER=\"line one\n" ++
+        "  indented line two\"\n" ++
+        "CONTINUED=\"--one \\\n" ++
+        "\t--two\"\n" ++
+        "NESTED=\"$(echo \"inner (paren)\")\"\n" ++
+        "echo \"${ITEMS[0]}\" \"$BANNER\" \"$CONTINUED\" \"$NESTED\"";
+    try std.testing.expectEqualStrings(expected, entries.get("run").?);
+}
+
+test "executing a section script evaluates prepended global variables in bash" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample =
+        \\APP_NAME="lash"
+        \\PORTS=(8080 9090)
+        \\
+        \\check:
+        \\    [ "$APP_NAME" = "lash" ] && [ "${PORTS[1]}" = "9090" ]
+        \\
+    ;
+
+    const segments = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(segments);
+
+    var entries = try parseEntries(allocator, segments);
+    defer freeMap(allocator, &entries);
+
+    const script = try constructShellFile(allocator, entries.get("check").?);
+    defer allocator.free(script);
+
+    var temp = try TempFile.create(allocator, io, script);
+    const code = blk: {
+        defer temp.delete(io) catch unreachable;
+        break :blk try runShellFile(io, temp.path);
+    };
+
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "parseLashfile extracts global variable names in order across declaration forms" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\TEST="This is a test"
+        \\export IMAGE=alpine:3.20
+        \\declare -A MAP=([a]=1 [b]=2)
+        \\FLAGS="--one"
+        \\FLAGS+=" --two"
+        \\
+        \\first:
+        \\    echo "$TEST"
+        \\
+    ;
+
+    const segments = try splitAtIndentedLines(allocator, sample);
+    defer allocator.free(segments);
+
+    var parsed = try parseLashfile(allocator, segments);
+    defer parsed.deinit(allocator);
+
+    const keys = parsed.globals.keys();
+    try std.testing.expectEqual(@as(usize, 4), keys.len);
+    try std.testing.expectEqualStrings("TEST", keys[0]);
+    try std.testing.expectEqualStrings("IMAGE", keys[1]);
+    try std.testing.expectEqualStrings("MAP", keys[2]);
+    try std.testing.expectEqualStrings("FLAGS", keys[3]);
+    try std.testing.expectEqualStrings("FLAGS=\"--one\"\nFLAGS+=\" --two\"", parsed.globals.get("FLAGS").?);
+}
+
+test "ShellKind.fromSpec classifies common shells, paths, and env wrappers" {
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("bash"));
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("/bin/bash"));
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("zsh"));
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("/usr/bin/zsh"));
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("ksh"));
+    try std.testing.expectEqual(ShellKind.bash_like, ShellKind.fromSpec("mksh"));
+    try std.testing.expectEqual(ShellKind.posix_sh, ShellKind.fromSpec("dash"));
+    try std.testing.expectEqual(ShellKind.posix_sh, ShellKind.fromSpec("/bin/sh"));
+    try std.testing.expectEqual(ShellKind.fish, ShellKind.fromSpec("fish"));
+    try std.testing.expectEqual(ShellKind.fish, ShellKind.fromSpec("/usr/bin/env fish"));
+    try std.testing.expectEqual(ShellKind.nu, ShellKind.fromSpec("nu"));
+    try std.testing.expectEqual(ShellKind.nu, ShellKind.fromSpec("nushell"));
+    try std.testing.expectEqual(ShellKind.nu, ShellKind.fromSpec("/usr/bin/env -S nu --no-config-file"));
+}
+
+test "parseCliArgs handles -s, --shell, --shell=, help flags, and errors" {
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "build" });
+        try std.testing.expectEqual(@as(?[]const u8, null), opts.shell);
+        try std.testing.expectEqual(@as(usize, 1), opts.positional_len);
+        try std.testing.expectEqualStrings("build", opts.positional[0]);
+    }
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "-s", "zsh", "build" });
+        try std.testing.expectEqualStrings("zsh", opts.shell.?);
+        try std.testing.expectEqual(@as(usize, 1), opts.positional_len);
+        try std.testing.expectEqualStrings("build", opts.positional[0]);
+    }
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "--shell", "fish", "print", "GREETING" });
+        try std.testing.expectEqualStrings("fish", opts.shell.?);
+        try std.testing.expectEqual(@as(usize, 2), opts.positional_len);
+        try std.testing.expectEqualStrings("print", opts.positional[0]);
+        try std.testing.expectEqualStrings("GREETING", opts.positional[1]);
+    }
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "--shell=nu", "globals" });
+        try std.testing.expectEqualStrings("nu", opts.shell.?);
+        try std.testing.expectEqualStrings("globals", opts.positional[0]);
+    }
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "-sdash", "first" });
+        try std.testing.expectEqualStrings("dash", opts.shell.?);
+        try std.testing.expectEqualStrings("first", opts.positional[0]);
+    }
+    {
+        const opts = try parseCliArgs(&[_][]const u8{ "lash", "--help" });
+        try std.testing.expect(opts.show_help);
+    }
+    try std.testing.expectError(error.MissingShellValue, parseCliArgs(&[_][]const u8{ "lash", "-s" }));
+    try std.testing.expectError(error.EmptyShellValue, parseCliArgs(&[_][]const u8{ "lash", "--shell=" }));
+    try std.testing.expectError(error.UnknownOption, parseCliArgs(&[_][]const u8{ "lash", "--unknown" }));
+}
+
+test "resolveShell enforces CLI > lashfile > env > bash precedence" {
+    try std.testing.expectEqualStrings("bash", resolveShell(null, null, null));
+    try std.testing.expectEqualStrings("bash", resolveShell("  ", "", "\t"));
+    try std.testing.expectEqualStrings("nu", resolveShell(null, null, "nu"));
+    try std.testing.expectEqualStrings("fish", resolveShell(null, "fish", "nu"));
+    try std.testing.expectEqualStrings("zsh", resolveShell("zsh", "fish", "nu"));
+}
+
+test "extractLashfileShell parses top-level LASH_SHELL and strips it from parsed globals" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\# Configure shell
+        \\LASH_SHELL="fish" # inline comment
+        \\
+        \\set GREETING "hello"
+        \\
+        \\greet:
+        \\    LASH_SHELL="ignored_inside_section"
+        \\    echo $GREETING
+        \\
+    ;
+
+    try std.testing.expectEqualStrings("fish", extractLashfileShell(sample).?);
+    try std.testing.expectEqualStrings("nu", parseLashShellLine("LASH_SHELL='nu'").?);
+    try std.testing.expectEqualStrings("/bin/dash", parseLashShellLine("LASH_SHELL=/bin/dash # posix").?);
+    try std.testing.expectEqualStrings("ksh", parseLashShellLine("export LASH_SHELL=\"ksh\"").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseLashShellLine("LASH_SHELL_OTHER=1"));
+
+    const segments = try splitAtIndentedLinesForShell(allocator, .fish, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, .fish, segments);
+    defer parsed.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), parsed.globals.count());
+    try std.testing.expect(parsed.globals.contains("GREETING"));
+    try std.testing.expect(!parsed.globals.contains("LASH_SHELL"));
+    try std.testing.expectEqualStrings(
+        "set GREETING \"hello\"\nLASH_SHELL=\"ignored_inside_section\"\necho $GREETING",
+        parsed.sections.get("greet").?,
+    );
+}
+
+test "constructShellFileForShell injects appropriate shebangs" {
+    const allocator = std.testing.allocator;
+
+    {
+        const s = try constructShellFileForShell(allocator, "bash", "echo hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/usr/bin/env bash\n\necho hi", s);
+    }
+    {
+        const s = try constructShellFileForShell(allocator, "zsh", "echo hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/usr/bin/env zsh\n\necho hi", s);
+    }
+    {
+        const s = try constructShellFileForShell(allocator, "nu", "print hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/usr/bin/env nu\n\nprint hi", s);
+    }
+    {
+        const s = try constructShellFileForShell(allocator, "/bin/dash", "echo hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/bin/dash\n\necho hi", s);
+    }
+    {
+        const s = try constructShellFileForShell(allocator, "/usr/bin/env fish", "echo hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/usr/bin/env fish\n\necho hi", s);
+    }
+    {
+        const s = try constructShellFileForShell(allocator, "bash -euo pipefail", "echo hi");
+        defer allocator.free(s);
+        try std.testing.expectEqualStrings("#!/usr/bin/env -S bash -euo pipefail\n\necho hi", s);
+    }
+}
+
+test "fish globals and multiline set blocks parse and format print body" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "LASH_SHELL=\"fish\"\n" ++
+        "set GREETING \"Hello\"\n" ++
+        "set -gx URL \"http://localhost:8080:\"\n" ++
+        "set ITEMS \\\n" ++
+        "    \"alpha:1\" \\\n" ++
+        "    \"beta:2\"\n" ++
+        "set -q SOME_QUERY\n\n" ++
+        "run:\n" ++
+        "    echo $GREETING $URL $ITEMS[1]\n";
+
+    const segments = try splitAtIndentedLinesForShell(allocator, .fish, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, .fish, segments);
+    defer parsed.deinit(allocator);
+
+    const keys = parsed.globals.keys();
+    try std.testing.expectEqual(@as(usize, 3), keys.len);
+    try std.testing.expectEqualStrings("GREETING", keys[0]);
+    try std.testing.expectEqualStrings("URL", keys[1]);
+    try std.testing.expectEqualStrings("ITEMS", keys[2]);
+
+    const print_body = try constructGlobalPrintBodyForShell(
+        allocator,
+        .fish,
+        parsed.globals_script,
+        "ITEMS",
+        parsed.globals.get("ITEMS").?,
+    );
+    defer allocator.free(print_body);
+    try std.testing.expect(std.mem.endsWith(u8, print_body, "\nprintf '%s\\n' $ITEMS"));
+}
+
+test "nu globals and multiline structures parse and distinguish let vs $env" {
+    const allocator = std.testing.allocator;
+    const sample =
+        \\LASH_SHELL="nu"
+        \\let GREETING = "Hello"
+        \\const APP_PORT: int = 8080
+        \\let CONFIG: record<host: string, port: int> = {
+        \\    host: "http://localhost:8080"
+        \\    port: 8080
+        \\}
+        \\$env.API_TOKEN = "secret:token:"
+        \\
+        \\serve:
+        \\    print $"($GREETING) ($CONFIG.host):($APP_PORT)"
+        \\
+    ;
+
+    const segments = try splitAtIndentedLinesForShell(allocator, .nu, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, .nu, segments);
+    defer parsed.deinit(allocator);
+
+    const keys = parsed.globals.keys();
+    try std.testing.expectEqual(@as(usize, 4), keys.len);
+    try std.testing.expectEqualStrings("GREETING", keys[0]);
+    try std.testing.expectEqualStrings("APP_PORT", keys[1]);
+    try std.testing.expectEqualStrings("CONFIG", keys[2]);
+    try std.testing.expectEqualStrings("API_TOKEN", keys[3]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.sections.count());
+    try std.testing.expect(parsed.sections.contains("serve"));
+
+    const let_body = try constructGlobalPrintBodyForShell(
+        allocator,
+        .nu,
+        parsed.globals_script,
+        "GREETING",
+        parsed.globals.get("GREETING").?,
+    );
+    defer allocator.free(let_body);
+    try std.testing.expect(std.mem.endsWith(u8, let_body, "\nprint $GREETING"));
+
+    const env_body = try constructGlobalPrintBodyForShell(
+        allocator,
+        .nu,
+        parsed.globals_script,
+        "API_TOKEN",
+        parsed.globals.get("API_TOKEN").?,
+    );
+    defer allocator.free(env_body);
+    try std.testing.expect(std.mem.endsWith(u8, env_body, "\nprint $env.API_TOKEN"));
+}
+
+test "executing section and global print body in dash / POSIX sh works without bashisms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample =
+        \\LASH_SHELL="dash"
+        \\APP_NAME="lash-posix"
+        \\export ENDPOINT="http://127.0.0.1:9000"
+        \\
+        \\verify:
+        \\    [ "$APP_NAME" = "lash-posix" ] && [ "$ENDPOINT" = "http://127.0.0.1:9000" ]
+        \\
+    ;
+
+    const shell_name = extractLashfileShell(sample).?;
+    const kind = ShellKind.fromSpec(shell_name);
+    try std.testing.expectEqual(ShellKind.posix_sh, kind);
+
+    const segments = try splitAtIndentedLinesForShell(allocator, kind, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, kind, segments);
+    defer parsed.deinit(allocator);
+
+    // 1. Execute section under dash (falling back to sh if dash is unavailable).
+    {
+        const script = try constructShellFileForShell(allocator, shell_name, parsed.sections.get("verify").?);
+        defer allocator.free(script);
+        var temp = try TempFile.create(allocator, io, script);
+        defer temp.delete(io) catch unreachable;
+
+        const code = runShellFileForShell(allocator, io, shell_name, temp.path) catch |err| switch (err) {
+            error.FileNotFound => try runShellFileForShell(allocator, io, "sh", temp.path),
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+
+    // 2. Verify global print body executes cleanly in dash/sh and produces exact output.
+    {
+        const print_body = try constructGlobalPrintBodyForShell(
+            allocator,
+            kind,
+            parsed.globals_script,
+            "APP_NAME",
+            parsed.globals.get("APP_NAME").?,
+        );
+        defer allocator.free(print_body);
+
+        const wrapped = try std.fmt.allocPrint(
+            allocator,
+            "out=\"$(\n{s}\n)\"\n[ \"$out\" = \"lash-posix\" ]\n",
+            .{print_body},
+        );
+        defer allocator.free(wrapped);
+
+        const script = try constructShellFileForShell(allocator, shell_name, wrapped);
+        defer allocator.free(script);
+        var temp = try TempFile.create(allocator, io, script);
+        defer temp.delete(io) catch unreachable;
+
+        const code = runShellFileForShell(allocator, io, shell_name, temp.path) catch |err| switch (err) {
+            error.FileNotFound => try runShellFileForShell(allocator, io, "sh", temp.path),
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
+}
+
+test "optional installed shells (zsh, ksh, fish, nu) execute generated scripts when present" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct {
+        shell: []const u8,
+        lashfile: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .shell = "zsh",
+            .lashfile =
+            \\GREETING="hello-zsh"
+            \\check:
+            \\    [[ "$GREETING" == "hello-zsh" ]]
+            ,
+        },
+        .{
+            .shell = "ksh",
+            .lashfile =
+            \\GREETING="hello-ksh"
+            \\check:
+            \\    [ "$GREETING" = "hello-ksh" ]
+            ,
+        },
+        .{
+            .shell = "fish",
+            .lashfile =
+            \\set GREETING "hello-fish"
+            \\check:
+            \\    test "$GREETING" = "hello-fish"
+            ,
+        },
+        .{
+            .shell = "nu",
+            .lashfile =
+            \\let GREETING = "hello-nu"
+            \\check:
+            \\    if $GREETING != "hello-nu" { exit 1 }
+            ,
+        },
+    };
+
+    for (cases) |c| {
+        const kind = ShellKind.fromSpec(c.shell);
+        const segments = try splitAtIndentedLinesForShell(allocator, kind, c.lashfile);
+        defer allocator.free(segments);
+        var parsed = try parseLashfileForShell(allocator, kind, segments);
+        defer parsed.deinit(allocator);
+
+        const script = try constructShellFileForShell(allocator, c.shell, parsed.sections.get("check").?);
+        defer allocator.free(script);
+        var temp = try TempFile.create(allocator, io, script);
+        defer temp.delete(io) catch unreachable;
+
+        const code = runShellFileForShell(allocator, io, c.shell, temp.path) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
 }

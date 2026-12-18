@@ -1,24 +1,60 @@
-# Completions for labeled bash
-# 
-# This file should be placed alongside the other shell completions.
-# These are often found in places like:
-# /usr/share/bash-completion/completions
-# ~/.bash_completions
-# ~/.bashrc
-# etc.
+# Place this script inside a file named 'lash'.
+# It should be located alongside your other bash completion scripts.
 
+# Completions for lash
 _lash()
 {
-  # COMP_WORDS[0] is 'lash'
-  # COMP_CWORD is the index of the word being typed
-  
-  # Only complete the first argument (the section name)
-  if [ "${#COMP_WORDS[@]}" != "2" ]; then
+  local lash_cmd="${COMP_WORDS[0]:-lash}"
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [ "${prev}" == "-s" ] || [ "${prev}" == "--shell" ]; then
+    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu" -- "${cur}"))
     return
   fi
-  local available_commands=$(lash sections 2>/dev/null)
-  COMPREPLY=($(compgen -W "${available_commands}" -- "${COMP_WORDS[1]}"))
+  if [[ "${cur}" == --shell=* ]]; then
+    local prefix="${cur#--shell=}"
+    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu" -- "${prefix}"))
+    return
+  fi
+  local shell_args=()
+  local pos_words=()
+  local pos_cword=0
+  local i=1
+  while [ "${i}" -lt "${#COMP_WORDS[@]}" ]; do
+    local w="${COMP_WORDS[i]}"
+    if [ "${w}" == "-s" ] || [ "${w}" == "--shell" ]; then
+      if [ "$((i + 1))" -lt "${#COMP_WORDS[@]}" ] && [ "$((i + 1))" -ne "${COMP_CWORD}" ]; then
+        shell_args=("-s" "${COMP_WORDS[i+1]}")
+      fi
+      i=$((i + 2))
+      continue
+    elif [[ "${w}" == --shell=* ]]; then
+      if [ "${i}" -ne "${COMP_CWORD}" ]; then
+        shell_args=("${w}")
+      fi
+      i=$((i + 1))
+      continue
+    fi
+    if [ "${i}" -eq "${COMP_CWORD}" ]; then
+      pos_cword="${#pos_words[@]}"
+    fi
+    pos_words+=("${w}")
+    i=$((i + 1))
+  done
+  local dynamic_sections=$("${lash_cmd}" "${shell_args[@]}" sections 2>/dev/null)
+  local dynamic_globals=$("${lash_cmd}" "${shell_args[@]}" globals 2>/dev/null)
+  if [ "${pos_cword}" == "1" ] && [ "${pos_words[0]}" == "print" ]; then
+    COMPREPLY=($(compgen -W "${dynamic_sections} ${dynamic_globals}" -- "${cur}"))
+    return
+  fi
+  if [ "${pos_cword}" != "0" ]; then
+    return
+  fi
+  local static_commands="sections globals completions print help"
+  if [[ "${cur}" == -* ]]; then
+    COMPREPLY=($(compgen -W "-s --shell -h --help" -- "${cur}"))
+    return
+  fi
+  COMPREPLY=($(compgen -W "${dynamic_sections} ${dynamic_globals} ${static_commands}" -- "${cur}"))
 } &&
-    complete -F _lash lash
-
-
+  complete -F _lash lash

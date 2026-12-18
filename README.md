@@ -1,18 +1,20 @@
-# Lash (Labeled Bash)
+# Lash (Labeled Shell)
 
-Lash is a lightweight, dependency-free alternative to tools like make or just. Written in Zig, it offers a small binary and a simple workflow for running named bash command blocks defined in a lashfile.
-Overview
+Lash is a lightweight, dependency-free alternative to tools like make or just. Written in Zig, it offers a small binary and a simple workflow for running named shell command blocks defined in a `lashfile`.
 
-Lash reads a file named lashfile, parses labeled sections (similar to Makefile targets or Justfile recipes), and executes the shell commands associated with the requested label.
-Why Lash?
+## Overview
+
+Lash reads a file named `lashfile`, parses labeled sections (similar to Makefile targets or Justfile recipes) and global variables, and executes the shell commands associated with the requested label. It defaults to `bash`, while supporting other shells such as `zsh`, `ksh`, `dash`, `sh`, `fish`, `nu` (Nushell), and more.
+
+## Why Lash?
 
  - Small binary: implemented in Zig for minimal footprint
- - Simple syntax: just write Bash under a label
- - No dependencies: runs on any POSIX system with /bin/sh
+ - Simple syntax: just write shell commands under a label
+ - Flexible shell support: defaults to `bash`, configurable per-invocation, per-`lashfile`, or via environment variable
 
 ## Example
 
-Your lashfile might look like this:
+Your `lashfile` might look like this:
 
 ```just
 build:
@@ -26,27 +28,60 @@ clean:
 
 Then run:
 
-```just
+```bash
 lash build
 ```
 
-This executes the build section in a temporary shell script.
+This executes the `build` section in a temporary shell script.
+
+## Selecting a Shell
+
+Lash resolves which shell to use in the following order of precedence:
+
+1. **CLI flag**: `lash -s <shell> <target>` or `lash --shell <shell> <target>` (also `--shell=<shell>`)
+2. **`lashfile` setting**: `LASH_SHELL="<shell>"` at the top of your `lashfile`
+3. **Environment variable**: `LASH_SHELL=<shell>`
+4. **Default**: `bash`
+
+For example, using `fish` in a `lashfile`:
+
+```fish
+LASH_SHELL="fish"
+
+set GREETING "Hello from fish"
+
+greet:
+    echo $GREETING
+```
+
+Or using Nushell (`nu`):
+
+```nu
+LASH_SHELL="nu"
+
+let GREETING = "Hello from Nushell"
+
+greet:
+    print $GREETING
+```
 
 ## Usage
 
-```just
-lash <section>
+```bash
+lash [-s|--shell <shell>] <section>|<global>|<command>
 ```
  - `section` is the label of the command block you want to run.
- - `lashfile` must be present in the current working directory.
- - Commands must be indented (with spaces or tabs) beneath a label ending in ':'.
+ - `global` evaluates and prints the value of a top-level global variable.
+ - `commands`: `sections`, `globals`, `print <name>`, `completions`, `help`.
+ - `lashfile` must be present in the current working directory when running sections or inspecting a file.
+ - Commands must be indented (with spaces or tabs) beneath a label ending in `:`.
 
 ## Notes
 
- - The contents of each section are wrapped in a temporary bash script and executed.
+ - The contents of each section (with any top-level global variables prepended) are wrapped in a temporary script with the appropriate shebang and executed by the selected shell.
  - Errors during command execution are printed to stderr.
- - File permissions are handled automatically for the temporary script.
- - Output is streamed to stdout.
+ - Temporary script cleanup is handled automatically, including on terminating signals.
+ - Output is streamed directly to stdout/stderr.
 
 ## Building
 
