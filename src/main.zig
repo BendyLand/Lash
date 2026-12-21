@@ -32,20 +32,25 @@ pub fn main(init: std.process.Init) !void {
         }
         std.posix.sigaction(sig, &act, null);
     }
-    const allocator = std.heap.page_allocator;
-    // use other allocator to test for memory leaks:
-    //
-    // var gpa = std.heap.DebugAllocator(.{}){};
-    // const allocator = gpa.allocator();
-    // defer {
-    //     // gpa.deinit() returns .ok or .leak
-    //     if (gpa.deinit() == .ok) {
-    //         std.debug.print("No leaks detected!\n", .{});
-    //     }
-    //     // NOTE: If it returns .leak, the GPA will automatically print
-    //     // a detailed stack trace of the leaked memory
-    // }
-    try runMain(allocator, init);
+    const exit_code = blk: {
+        const allocator = std.heap.page_allocator;
+        // use other allocator to test for memory leaks:
+        //
+        // var gpa = std.heap.DebugAllocator(.{}){};
+        // const allocator = gpa.allocator();
+        // defer {
+        //     // gpa.deinit() returns .ok or .leak
+        //     if (gpa.deinit() == .ok) {
+        //         std.debug.print("No leaks detected!\n", .{});
+        //     }
+        //     // NOTE: If it returns .leak, the GPA will automatically print
+        //     // a detailed stack trace of the leaked memory
+        // }
+        break :blk try runMainStatus(allocator, init);
+    };
+    if (exit_code != 0) {
+        std.process.exit(exit_code);
+    }
 }
 
 var global_temp_path: std.atomic.Value(?[*:0]const u8) = .init(null);
@@ -70,6 +75,7 @@ pub const ShellKind = enum {
     posix_sh,
     fish,
     nu,
+    mpsh,
 
     pub fn fromSpec(spec: []const u8) ShellKind {
         var it = std.mem.tokenizeAny(u8, spec, " \t");
@@ -108,6 +114,9 @@ pub const ShellKind = enum {
         }
         if (std.mem.eql(u8, base, "nu") or std.mem.eql(u8, base, "nushell")) {
             return .nu;
+        }
+        if (std.mem.eql(u8, base, "mpsh")) {
+            return .mpsh;
         }
         return .posix_sh;
     }
@@ -198,6 +207,10 @@ pub fn parseLashShellLine(raw_line: []const u8) ?[]const u8 {
     var line = std.mem.trimEnd(u8, raw_line, "\r");
     if (hasKeywordPrefix(line, "export")) {
         line = std.mem.trimStart(u8, line["export".len..], " \t");
+    } else if (std.mem.startsWith(u8, line, "$env.")) {
+        line = line["$env.".len..];
+    } else if (line.len > 0 and line[0] == '$') {
+        line = line[1..];
     }
     if (!std.mem.startsWith(u8, line, "LASH_SHELL")) return null;
     var rest = std.mem.trimStart(u8, line["LASH_SHELL".len..], " \t");
@@ -258,6 +271,13 @@ pub fn extractLashfileShell(input: []const u8) ?[]const u8 {
 }
 
 pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
+    const exit_code = try runMainStatus(allocator, init);
+    if (exit_code != 0) {
+        std.process.exit(exit_code);
+    }
+}
+
+pub fn runMainStatus(allocator: std.mem.Allocator, init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     defer init.arena.allocator().free(args);
 
@@ -268,25 +288,25 @@ pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
             error.UnknownOption => std.debug.print("Error: Unknown command-line option.\n\n", .{}),
         }
         printHelp();
-        return;
+        return 1;
     };
 
     if (cli_opts.show_help or cli_opts.positional_len == 0 or std.mem.eql(u8, cli_opts.positional[0], "help")) {
         printHelp();
-        return;
+        return 0;
     } else if (std.mem.eql(u8, cli_opts.positional[0], "completions")) {
         try printCompletionScript(init);
-        return;
+        return 0;
     }
 
     const file = std.Io.Dir.cwd().openFile(init.io, "lashfile", .{}) catch |err| {
         std.debug.print("Unable to open file: {any}\n", .{err});
-        return;
+        return 1;
     };
     defer file.close(init.io);
     const contents = std.Io.Dir.cwd().readFileAlloc(init.io, "lashfile", allocator, std.Io.Limit.limited(1024 * 1024 * 10)) catch |err| {
         std.debug.print("Unable to read file: {any}\n", .{err});
-        return;
+        return 1;
     };
     defer allocator.free(contents);
 
@@ -306,53 +326,70 @@ pub fn runMain(allocator: std.mem.Allocator, init: std.process.Init) !void {
         while (it.next()) |entry| {
             try println(init, entry.key_ptr.*);
         }
-        return;
+        return 0;
     } else if (std.mem.eql(u8, target, "globals")) {
         for (parsed.globals.keys()) |key| {
             try println(init, key);
         }
-        return;
+        return 0;
     } else if (std.mem.eql(u8, target, "print")) {
         const print_name = if (cli_opts.positional_len >= 2) cli_opts.positional[1] else null;
-        try printTargetName(init, print_name, parsed);
-        return;
+        return try printTargetNameStatus(init, print_name, parsed);
     }
 
+    return try executeParsedTarget(allocator, init.io, effective_shell, shell_kind, parsed, target);
+}
+
+pub fn executeParsedTarget(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    effective_shell: []const u8,
+    shell_kind: ShellKind,
+    parsed: ParsedLashfile,
+    target: []const u8,
+) !u8 {
     if (parsed.sections.get(target)) |cmd| {
         const shell_file = constructShellFileForShell(allocator, effective_shell, cmd) catch |err| {
             std.debug.print("Error constructing shell file: {any}\n", .{err});
-            return;
+            return 1;
         };
         defer allocator.free(shell_file);
-        var temp = try TempFile.create(allocator, init.io, shell_file);
-        defer temp.delete(init.io) catch |err| {
-            std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+        var temp = try TempFile.create(allocator, io, shell_file);
+        const exit_code: u8 = blk: {
+            defer temp.delete(io) catch |err| {
+                std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+            };
+            break :blk runShellFileForShell(allocator, io, effective_shell, temp.path) catch |err| {
+                std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
+                break :blk 1;
+            };
         };
-        _ = runShellFileForShell(allocator, init.io, effective_shell, temp.path) catch |err| {
-            std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
-            return;
-        };
+        return exit_code;
     } else if (parsed.globals.get(target)) |var_def| {
         const body = constructGlobalPrintBodyForShell(allocator, shell_kind, parsed.globals_script, target, var_def) catch |err| {
             std.debug.print("Error constructing shell file: {any}\n", .{err});
-            return;
+            return 1;
         };
         defer allocator.free(body);
         const shell_file = constructShellFileForShell(allocator, effective_shell, body) catch |err| {
             std.debug.print("Error constructing shell file: {any}\n", .{err});
-            return;
+            return 1;
         };
         defer allocator.free(shell_file);
-        var temp = try TempFile.create(allocator, init.io, shell_file);
-        defer temp.delete(init.io) catch |err| {
-            std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+        var temp = try TempFile.create(allocator, io, shell_file);
+        const exit_code: u8 = blk: {
+            defer temp.delete(io) catch |err| {
+                std.debug.print("Warning: Failed to delete temp file: {any}\n", .{err});
+            };
+            break :blk runShellFileForShell(allocator, io, effective_shell, temp.path) catch |err| {
+                std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
+                break :blk 1;
+            };
         };
-        _ = runShellFileForShell(allocator, init.io, effective_shell, temp.path) catch |err| {
-            std.debug.print("Unable to execute shell '{s}': {any}\n", .{ effective_shell, err });
-            return;
-        };
+        return exit_code;
     } else {
         std.debug.print("Section or global '{s}' not found.\n", .{target});
+        return 1;
     }
 }
 
@@ -575,6 +612,83 @@ pub fn parseNuVarAssignment(raw_line: []const u8) ?NuVarInfo {
     return null;
 }
 
+pub const MpshVarInfo = struct {
+    name: []const u8,
+    is_env: bool,
+};
+
+pub fn parseMpshVarAssignment(raw_line: []const u8) ?MpshVarInfo {
+    const line = std.mem.trimEnd(u8, raw_line, "\r");
+    if (line.len == 0 or std.ascii.isWhitespace(line[0])) return null;
+
+    var is_env = false;
+    var start: usize = 0;
+    if (line[0] == '$') {
+        is_env = true;
+        start = 1;
+    }
+    if (start >= line.len or !isIdentStart(line[start])) return null;
+
+    var end = start + 1;
+    while (end < line.len and isIdentContinue(line[end])) : (end += 1) {}
+    const name = line[start..end];
+
+    var i = end;
+    var has_subscript = false;
+    if (!is_env and i < line.len and line[i] == '[') {
+        has_subscript = true;
+        i += 1;
+        var depth: usize = 1;
+        while (i < line.len and depth > 0) : (i += 1) {
+            if (line[i] == '[') depth += 1 else if (line[i] == ']') depth -= 1;
+        }
+        if (depth != 0) return null;
+    }
+
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+
+    if (!is_env and !has_subscript and i < line.len and line[i] == ':') {
+        i += 1;
+        var bracket_depth: usize = 0;
+        var brace_depth: usize = 0;
+        var paren_depth: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (bracket_depth == 0 and brace_depth == 0 and paren_depth == 0) {
+                if (c == '=') break;
+                if (c == '#') return null;
+            }
+            switch (c) {
+                '[' => bracket_depth += 1,
+                ']' => if (bracket_depth > 0) {
+                    bracket_depth -= 1;
+                },
+                '{' => brace_depth += 1,
+                '}' => if (brace_depth > 0) {
+                    brace_depth -= 1;
+                },
+                '(' => paren_depth += 1,
+                ')' => if (paren_depth > 0) {
+                    paren_depth -= 1;
+                },
+                else => {},
+            }
+        }
+        if (i < line.len and line[i] == '=' and (i + 1 >= line.len or line[i + 1] != '=')) {
+            return .{ .name = name, .is_env = false };
+        }
+        return null;
+    }
+
+    if (i < line.len and line[i] == '=' and (i + 1 >= line.len or line[i + 1] != '=')) {
+        return .{ .name = name, .is_env = is_env };
+    }
+    if (i + 1 < line.len and line[i] == '+' and line[i + 1] == '=') {
+        return .{ .name = name, .is_env = is_env };
+    }
+    return null;
+}
+
 pub fn isVarAssignmentForShell(shell_kind: ShellKind, line: []const u8) bool {
     if (line.len == 0 or std.ascii.isWhitespace(line[0])) return false;
     if (parseLashShellLine(line) != null) return false;
@@ -583,6 +697,7 @@ pub fn isVarAssignmentForShell(shell_kind: ShellKind, line: []const u8) bool {
         .posix_sh => isSimpleAssignment(line) or hasKeywordPrefix(line, "export") or hasKeywordPrefix(line, "readonly"),
         .fish => parseFishSetVarName(line) != null or hasKeywordPrefix(line, "export"),
         .nu => parseNuVarAssignment(line) != null,
+        .mpsh => parseMpshVarAssignment(line) != null,
     };
 }
 
@@ -856,16 +971,149 @@ const NuMultilineState = struct {
     }
 };
 
+const MpshMultilineState = struct {
+    const Delim = enum { paren, bracket, brace };
+    const Quote = enum { none, single, double, triple_single, triple_double };
+
+    quote: Quote = .none,
+    escaped_newline: bool = false,
+    stack: [64]Delim = undefined,
+    stack_len: usize = 0,
+
+    fn push(self: *MpshMultilineState, d: Delim) void {
+        if (self.stack_len < self.stack.len) {
+            self.stack[self.stack_len] = d;
+            self.stack_len += 1;
+        }
+    }
+
+    fn popMatching(self: *MpshMultilineState, d: Delim) void {
+        if (self.stack_len > 0 and self.stack[self.stack_len - 1] == d) {
+            self.stack_len -= 1;
+        }
+    }
+
+    pub fn feedLine(self: *MpshMultilineState, raw_line: []const u8) void {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        var escaped = false;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            switch (self.quote) {
+                .single => {
+                    if (escaped) {
+                        escaped = false;
+                        continue;
+                    }
+                    if (c == '\\') {
+                        escaped = true;
+                        continue;
+                    }
+                    if (c == '\'') self.quote = .none;
+                    continue;
+                },
+                .double => {
+                    if (escaped) {
+                        escaped = false;
+                        continue;
+                    }
+                    if (c == '\\') {
+                        escaped = true;
+                        continue;
+                    }
+                    if (c == '"') self.quote = .none;
+                    continue;
+                },
+                .triple_single => {
+                    if (escaped) {
+                        escaped = false;
+                        continue;
+                    }
+                    if (c == '\\') {
+                        escaped = true;
+                        continue;
+                    }
+                    if (c == '\'' and i + 2 < line.len and line[i + 1] == '\'' and line[i + 2] == '\'') {
+                        self.quote = .none;
+                        i += 2;
+                    }
+                    continue;
+                },
+                .triple_double => {
+                    if (escaped) {
+                        escaped = false;
+                        continue;
+                    }
+                    if (c == '\\') {
+                        escaped = true;
+                        continue;
+                    }
+                    if (c == '"' and i + 2 < line.len and line[i + 1] == '"' and line[i + 2] == '"') {
+                        self.quote = .none;
+                        i += 2;
+                    }
+                    continue;
+                },
+                .none => {},
+            }
+
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '#') {
+                break;
+            }
+            if (c == '\'' and i + 2 < line.len and line[i + 1] == '\'' and line[i + 2] == '\'') {
+                self.quote = .triple_single;
+                i += 2;
+            } else if (c == '"' and i + 2 < line.len and line[i + 1] == '"' and line[i + 2] == '"') {
+                self.quote = .triple_double;
+                i += 2;
+            } else if (c == '\'') {
+                self.quote = .single;
+            } else if (c == '"') {
+                self.quote = .double;
+            } else switch (c) {
+                '(' => self.push(.paren),
+                ')' => self.popMatching(.paren),
+                '[' => self.push(.bracket),
+                ']' => self.popMatching(.bracket),
+                '{' => self.push(.brace),
+                '}' => self.popMatching(.brace),
+                else => {},
+            }
+        }
+        self.escaped_newline = switch (self.quote) {
+            .none, .single, .double => escaped,
+            .triple_single, .triple_double => false,
+        };
+        if ((self.quote == .single or self.quote == .double) and !escaped) {
+            self.quote = .none;
+        }
+    }
+
+    pub fn continues(self: *const MpshMultilineState) bool {
+        return self.quote != .none or self.stack_len > 0 or self.escaped_newline;
+    }
+};
+
 const ShellMultilineState = union(enum) {
     bash: BashMultilineState,
     fish: FishMultilineState,
     nu: NuMultilineState,
+    mpsh: MpshMultilineState,
 
     pub fn init(shell_kind: ShellKind) ShellMultilineState {
         return switch (shell_kind) {
             .bash_like, .posix_sh => .{ .bash = .{} },
             .fish => .{ .fish = .{} },
             .nu => .{ .nu = .{} },
+            .mpsh => .{ .mpsh = .{} },
         };
     }
 
@@ -874,6 +1122,7 @@ const ShellMultilineState = union(enum) {
             .bash => |*s| s.feedLine(raw_line),
             .fish => |*s| s.feedLine(raw_line),
             .nu => |*s| s.feedLine(raw_line),
+            .mpsh => |*s| s.feedLine(raw_line),
         }
     }
 
@@ -882,6 +1131,7 @@ const ShellMultilineState = union(enum) {
             .bash => |*s| s.continues(),
             .fish => |*s| s.continues(),
             .nu => |*s| s.continues(),
+            .mpsh => |*s| s.continues(),
         };
     }
 };
@@ -1089,6 +1339,11 @@ pub fn extractGlobalVarNamesForShell(
                 try out.append(allocator, info.name);
             }
         },
+        .mpsh => {
+            if (parseMpshVarAssignment(raw_line)) |info| {
+                try out.append(allocator, info.name);
+            }
+        },
     }
 }
 
@@ -1144,7 +1399,7 @@ pub fn parseLashfileForShell(
             const header_trimmed = std.mem.trimEnd(u8, first_line, " \t\r");
             const key_slice = header_trimmed[0 .. header_trimmed.len - 1];
             const rest_start = trimmed_seg[first_line.len..];
-            const value_slice = std.mem.trimStart(u8, rest_start, "\n\r\t ");
+            const value_slice = trimLeadingBlankLines(rest_start);
             const stripped = try stripCommonIndent(allocator, value_slice);
             errdefer allocator.free(stripped);
             try raw_sections.append(allocator, .{
@@ -1231,6 +1486,19 @@ fn isNuEnvGlobal(var_def: []const u8, var_name: []const u8) bool {
     return is_env;
 }
 
+fn isMpshEnvGlobal(var_def: []const u8, var_name: []const u8) bool {
+    var is_env = false;
+    var lines = std.mem.splitScalar(u8, var_def, '\n');
+    while (lines.next()) |line| {
+        if (parseMpshVarAssignment(line)) |info| {
+            if (std.mem.eql(u8, info.name, var_name)) {
+                is_env = info.is_env;
+            }
+        }
+    }
+    return is_env;
+}
+
 pub fn constructGlobalPrintBody(
     allocator: std.mem.Allocator,
     globals_script: []const u8,
@@ -1254,6 +1522,10 @@ pub fn constructGlobalPrintBodyForShell(
             std.fmt.allocPrint(allocator, "{s}\nprint $env.{s}", .{ globals_script, var_name })
         else
             std.fmt.allocPrint(allocator, "{s}\nprint ${s}", .{ globals_script, var_name }),
+        .mpsh => if (isMpshEnvGlobal(var_def, var_name))
+            std.fmt.allocPrint(allocator, "{s}\nprint(${s})", .{ globals_script, var_name })
+        else
+            std.fmt.allocPrint(allocator, "{s}\nprint({s})", .{ globals_script, var_name }),
     };
 }
 
@@ -1286,15 +1558,44 @@ pub fn freeMap(allocator: std.mem.Allocator, map: *std.StringHashMap([]const u8)
     map.deinit();
 }
 
+fn trimLeadingBlankLines(text: []const u8) []const u8 {
+    var rest = text;
+    while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+        if (std.mem.trim(u8, rest[0..nl], " \t\r").len == 0) {
+            rest = rest[nl + 1 ..];
+        } else {
+            return rest;
+        }
+    }
+    if (std.mem.trim(u8, rest, " \t\r").len == 0) return "";
+    return rest;
+}
+
 fn stripCommonIndent(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     if (text.len == 0) return allocator.dupe(u8, "");
+
+    var min_indent: ?usize = null;
+    var scan_it = std.mem.splitScalar(u8, text, '\n');
+    while (scan_it.next()) |raw_line| {
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.trim(u8, no_cr, " \t").len == 0) continue;
+
+        var indent: usize = 0;
+        while (indent < no_cr.len and (no_cr[indent] == ' ' or no_cr[indent] == '\t')) : (indent += 1) {}
+        min_indent = if (min_indent) |cur| @min(cur, indent) else indent;
+    }
+
+    const strip_len = min_indent orelse 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var slices: std.ArrayList([]const u8) = .empty;
     defer slices.deinit(allocator);
-    while (lines.next()) |line| {
-        const no_cr = std.mem.trimEnd(u8, line, "\r");
-        const trimmed = std.mem.trimStart(u8, no_cr, "\t ");
-        try slices.append(allocator, trimmed);
+    while (lines.next()) |raw_line| {
+        const no_cr = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.trim(u8, no_cr, " \t").len == 0) {
+            try slices.append(allocator, "");
+        } else {
+            try slices.append(allocator, no_cr[@min(strip_len, no_cr.len)..]);
+        }
     }
     return std.mem.join(allocator, "\n", slices.items);
 }
@@ -1456,7 +1757,7 @@ pub fn printHelp() void {
         \\Options:
         \\ -s, --shell <shell> : shell to execute tasks with (default: bash).
         \\                       Overrides LASH_SHELL in lashfile and environment.
-        \\                       Examples: bash, zsh, ksh, dash, sh, fish, nu
+        \\                       Examples: bash, zsh, ksh, dash, sh, fish, nu, mpsh
         \\ -h, --help          : show this help message
         \\
         \\Available commands:
@@ -1483,12 +1784,12 @@ pub fn printCompletionScript(init: std.process.Init) !void {
         \\  local cur="${COMP_WORDS[COMP_CWORD]}"
         \\  local prev="${COMP_WORDS[COMP_CWORD-1]}"
         \\  if [ "${prev}" == "-s" ] || [ "${prev}" == "--shell" ]; then
-        \\    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu" -- "${cur}"))
+        \\    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu mpsh" -- "${cur}"))
         \\    return
         \\  fi
         \\  if [[ "${cur}" == --shell=* ]]; then
         \\    local prefix="${cur#--shell=}"
-        \\    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu" -- "${prefix}"))
+        \\    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu mpsh" -- "${prefix}"))
         \\    return
         \\  fi
         \\  local shell_args=()
@@ -1551,19 +1852,24 @@ pub fn printTarget(init: std.process.Init, args: []const [:0]const u8, parsed: P
 }
 
 pub fn printTargetName(init: std.process.Init, target_name: ?[]const u8, parsed: ParsedLashfile) !void {
+    _ = try printTargetNameStatus(init, target_name, parsed);
+}
+
+fn printTargetNameStatus(init: std.process.Init, target_name: ?[]const u8, parsed: ParsedLashfile) !u8 {
     const name = target_name orelse {
         printHelp();
-        return;
+        return 0;
     };
     if (parsed.sections.get(name)) |val| {
         try println(init, val);
-        return;
+        return 0;
     }
     if (parsed.globals.get(name)) |val| {
         try println(init, val);
-        return;
+        return 0;
     }
     std.debug.print("Section or global '{s}' not found.\n", .{name});
+    return 1;
 }
 
 test "runShellFile handles signal-terminated child and cleans up temp file" {
@@ -2118,6 +2424,20 @@ test "optional installed shells (zsh, ksh, fish, nu) execute generated scripts w
             \\    if $GREETING != "hello-nu" { exit 1 }
             ,
         },
+        .{
+            .shell = "mpsh",
+            .lashfile =
+            \\$GREETING = "hello-mpsh"
+            \\ITEMS = [
+            \\    "a",
+            \\    "b",
+            \\]
+            \\check:
+            \\    for item in ITEMS:
+            \\        if item == "a":
+            \\            assert $GREETING == "hello-mpsh"
+            ,
+        },
     };
 
     for (cases) |c| {
@@ -2137,5 +2457,166 @@ test "optional installed shells (zsh, ksh, fish, nu) execute generated scripts w
             else => return err,
         };
         try std.testing.expectEqual(@as(u8, 0), code);
+    }
+}
+
+test "stripCommonIndent preserves relative nested block indentation and leading blank lines" {
+    const allocator = std.testing.allocator;
+    const sample =
+        "nested:\n" ++
+        "    \n" ++
+        "    for f in flags:\n" ++
+        "        if f == \"-O2\":\n" ++
+        "            print(f)\n" ++
+        "        \n" ++
+        "        print(\"checked\")\n" ++
+        "    print(\"done\")\n";
+
+    const segments = try splitAtIndentedLinesForShell(allocator, .mpsh, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, .mpsh, segments);
+    defer parsed.deinit(allocator);
+
+    const expected =
+        "for f in flags:\n" ++
+        "    if f == \"-O2\":\n" ++
+        "        print(f)\n" ++
+        "\n" ++
+        "    print(\"checked\")\n" ++
+        "print(\"done\")";
+    try std.testing.expectEqualStrings(expected, parsed.sections.get("nested").?);
+}
+
+test "executeParsedTarget propagates non-zero exit status and cleans up temp file" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample =
+        \\ok:
+        \\    exit 0
+        \\
+        \\fail:
+        \\    exit 42
+        \\
+    ;
+
+    const segments = try splitAtIndentedLinesForShell(allocator, .bash_like, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, .bash_like, segments);
+    defer parsed.deinit(allocator);
+
+    const ok_code = try executeParsedTarget(allocator, io, "bash", .bash_like, parsed, "ok");
+    try std.testing.expectEqual(@as(u8, 0), ok_code);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), global_temp_path.load(.acquire));
+
+    const fail_code = try executeParsedTarget(allocator, io, "bash", .bash_like, parsed, "fail");
+    try std.testing.expectEqual(@as(u8, 42), fail_code);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), global_temp_path.load(.acquire));
+
+    const missing_code = try executeParsedTarget(allocator, io, "bash", .bash_like, parsed, "nonexistent");
+    try std.testing.expectEqual(@as(u8, 1), missing_code);
+
+    const bad_shell_code = try executeParsedTarget(allocator, io, "nonexistent_shell_xyz_123", .posix_sh, parsed, "ok");
+    try std.testing.expectEqual(@as(u8, 1), bad_shell_code);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), global_temp_path.load(.acquire));
+}
+
+test "mpsh globals, multiline brackets/braces/triple-quotes, and print bodies parse cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(ShellKind.mpsh, ShellKind.fromSpec("mpsh"));
+    try std.testing.expectEqual(ShellKind.mpsh, ShellKind.fromSpec("mpsh --no-rc"));
+    try std.testing.expectEqual(ShellKind.mpsh, ShellKind.fromSpec("/usr/bin/env -S mpsh --no-rc"));
+
+    const sample =
+        \\$LASH_SHELL = "mpsh --no-rc"
+        \\$CC = "clang"
+        \\URL = "http://localhost:8080:"
+        \\PORT: int = 8080
+        \\CFLAGS = [
+        \\    "-O2",
+        \\    "-Wall", # comment with ] inside
+        \\]
+        \\CFLAGS += ["-Wextra"]
+        \\CONFIG = {
+        \\    "host": "localhost",
+        \\    "url": "http://localhost:8080:",
+        \\}
+        \\BANNER = """line one
+        \\  indented line two"""
+        \\
+        \\build:
+        \\    found = False
+        \\    for flag in CFLAGS:
+        \\        if flag == "-Wextra":
+        \\            found = True
+        \\    assert found
+        \\    assert $CC == "clang"
+        \\    assert PORT == 8080
+        \\    assert CONFIG["host"] == "localhost"
+        \\
+        \\fail_section:
+        \\    import sys
+        \\    sys.exit(7)
+        \\
+    ;
+
+    const shell_spec = extractLashfileShell(sample).?;
+    try std.testing.expectEqualStrings("mpsh --no-rc", shell_spec);
+    const kind = ShellKind.fromSpec(shell_spec);
+    try std.testing.expectEqual(ShellKind.mpsh, kind);
+
+    const segments = try splitAtIndentedLinesForShell(allocator, kind, sample);
+    defer allocator.free(segments);
+    var parsed = try parseLashfileForShell(allocator, kind, segments);
+    defer parsed.deinit(allocator);
+
+    const keys = parsed.globals.keys();
+    try std.testing.expectEqual(@as(usize, 6), keys.len);
+    try std.testing.expectEqualStrings("CC", keys[0]);
+    try std.testing.expectEqualStrings("URL", keys[1]);
+    try std.testing.expectEqualStrings("PORT", keys[2]);
+    try std.testing.expectEqualStrings("CFLAGS", keys[3]);
+    try std.testing.expectEqualStrings("CONFIG", keys[4]);
+    try std.testing.expectEqualStrings("BANNER", keys[5]);
+    try std.testing.expectEqual(@as(usize, 2), parsed.sections.count());
+
+    const env_print = try constructGlobalPrintBodyForShell(
+        allocator,
+        .mpsh,
+        parsed.globals_script,
+        "CC",
+        parsed.globals.get("CC").?,
+    );
+    defer allocator.free(env_print);
+    try std.testing.expect(std.mem.endsWith(u8, env_print, "\nprint($CC)"));
+
+    const py_print = try constructGlobalPrintBodyForShell(
+        allocator,
+        .mpsh,
+        parsed.globals_script,
+        "CFLAGS",
+        parsed.globals.get("CFLAGS").?,
+    );
+    defer allocator.free(py_print);
+    try std.testing.expect(std.mem.endsWith(u8, py_print, "\nprint(CFLAGS)"));
+
+    // Execute under real mpsh if installed.
+    {
+        const script = try constructShellFileForShell(allocator, shell_spec, parsed.sections.get("build").?);
+        defer allocator.free(script);
+        var temp = try TempFile.create(allocator, io, script);
+        defer temp.delete(io) catch unreachable;
+
+        const maybe_code: ?u8 = runShellFileForShell(allocator, io, shell_spec, temp.path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (maybe_code) |code| {
+            try std.testing.expectEqual(@as(u8, 0), code);
+            const fail_code = try executeParsedTarget(allocator, io, shell_spec, kind, parsed, "fail_section");
+            try std.testing.expectEqual(@as(u8, 7), fail_code);
+        }
     }
 }

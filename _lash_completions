@@ -8,12 +8,12 @@ _lash()
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [ "${prev}" == "-s" ] || [ "${prev}" == "--shell" ]; then
-    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu" -- "${cur}"))
+    COMPREPLY=($(compgen -W "bash zsh ksh dash sh fish nu mpsh" -- "${cur}"))
     return
   fi
   if [[ "${cur}" == --shell=* ]]; then
     local prefix="${cur#--shell=}"
-    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu" -- "${prefix}"))
+    COMPREPLY=($(compgen -P "--shell=" -W "bash zsh ksh dash sh fish nu mpsh" -- "${prefix}"))
     return
   fi
   local shell_args=()
